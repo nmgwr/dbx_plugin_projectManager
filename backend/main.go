@@ -224,7 +224,7 @@ func main() {
 	}
 	metadata := dbxpluginsdk.Metadata{
 		ID:           "com.nmgjiahang.dbx-plugin-pm",
-		Version:      "0.7.1",
+		Version:      "0.8.0",
 		Capabilities: []string{},
 	}
 	server := dbxpluginsdk.NewServer(metadata, &plugin{store: store})

@@ -3,7 +3,7 @@
   "manifest_version": 1,
   "id": "com.nmgjiahang.dbx-plugin-pm",
   "name": "轻量项目管理",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "publisher": "nmgjiahang",
   "description": "DBX 内的轻量项目管理：工作空间、任务看板、Markdown 文档、资料文件。",
   "icon": "assets/plugin.png",
