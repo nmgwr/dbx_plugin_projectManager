@@ -1,0 +1,282 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	dbxpluginsdk "github.com/t8y2/dbx/plugins/sdk/go/dbx-plugin-sdk"
+)
+
+// 存储位置自定义 + 系统应用打开文件。
+// 指针文件 settings.json 固定放在默认数据目录里：{"customDir": "..."}，
+// 有它则用自定义目录，没有或目录不可用则回退默认（见 doc/技术架构.md）。
+
+// AssetOpen 用系统默认应用打开文件（方案A）：外部修改直接落在插件保存的文件上，
+// 下次 AssetPreview 会顺手刷新 size/updated_at，两边始终对得上。
+// 磁盘文件名带扩展名（assetDiskPath），macOS 才能按 .xlsx/.docx 选对 Office。
+func (s *Service) AssetOpen(params json.RawMessage) (any, *dbxpluginsdk.PluginError) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if e := decode(params, &in); e != nil {
+		return nil, e
+	}
+	var name string
+	if err := s.store.db.QueryRow(`SELECT name FROM assets WHERE id = ? AND deleted_at IS NULL`, in.ID).Scan(&name); err != nil {
+		return nil, notFound("file")
+	}
+	path := s.assetDiskPath(in.ID, name)
+	if _, err := os.Stat(path); err != nil {
+		return nil, notFound("file on disk")
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", path)
+	case "windows":
+		cmd = exec.Command("cmd", "/c", "start", "", path)
+	default:
+		cmd = exec.Command("xdg-open", path)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, internalError(err)
+	}
+	// 不等进程退出：open/xdg-open 都是发完请求就返回。
+	go cmd.Wait()
+	return map[string]any{"ok": true}, nil
+}
+
+// ---------- 系统目录选择器 ----------
+
+// SystemPickDirectory 调原生目录选择对话框（sidecar 就是原生进程，不依赖宿主能力）。
+// 用户取消时返回 cancelled=true，不报错。
+func (s *Service) SystemPickDirectory(params json.RawMessage) (any, *dbxpluginsdk.PluginError) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("osascript", "-e",
+			`set f to choose folder with prompt "选择数据存储目录"`+"\n"+`POSIX path of f`)
+	case "windows":
+		cmd = exec.Command("powershell", "-NoProfile", "-Command",
+			`Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }`)
+	default:
+		// 优先 zenity，退化 kdialog
+		if _, err := exec.LookPath("zenity"); err == nil {
+			cmd = exec.Command("zenity", "--file-selection", "--directory", "--title=选择数据存储目录")
+		} else {
+			cmd = exec.Command("kdialog", "--getexistingdirectory")
+		}
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		// 取消/关闭对话框：退出码非 0，静默返回 cancelled
+		return map[string]any{"cancelled": true}, nil
+	}
+	dir := strings.TrimSpace(string(out))
+	dir = strings.TrimSuffix(dir, "/")
+	if dir == "" {
+		return map[string]any{"cancelled": true}, nil
+	}
+	return map[string]any{"cancelled": false, "dir": dir}, nil
+}
+
+// ---------- 存储位置 ----------
+
+func pointerPath(defaultDir string) string {
+	return filepath.Join(defaultDir, "settings.json")
+}
+
+// readCustomDir 读指针文件；指针坏了返回 ""（静默回退默认，不删文件——
+// 目录可能只是临时不可用，比如外接盘没挂载）。
+func readCustomDir(defaultDir string) string {
+	b, err := os.ReadFile(pointerPath(defaultDir))
+	if err != nil {
+		return ""
+	}
+	var s struct {
+		CustomDir string `json:"customDir"`
+	}
+	if json.Unmarshal(b, &s) != nil {
+		return ""
+	}
+	return strings.TrimSpace(s.CustomDir)
+}
+
+// validateWritableDir 确认目录可建可写，返回规整后的绝对路径。
+func validateWritableDir(dir string) (string, *dbxpluginsdk.PluginError) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return "", invalidParams("dir is required")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", invalidParams("invalid dir")
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return "", invalidParams("cannot create dir: " + err.Error())
+	}
+	probe, err := os.CreateTemp(abs, ".probe-*")
+	if err != nil {
+		return "", invalidParams("dir is not writable: " + err.Error())
+	}
+	probe.Close()
+	os.Remove(probe.Name())
+	return abs, nil
+}
+
+// StorageGetInfo 返回当前/默认/自定义三个路径，设置弹层用。
+func (p *plugin) StorageGetInfo() (any, *dbxpluginsdk.PluginError) {
+	def := defaultDataDir()
+	custom := readCustomDir(def)
+	return map[string]any{
+		"currentDir": p.store.dataDir,
+		"defaultDir": def,
+		"customDir":  custom,
+	}, nil
+}
+
+// StorageSetCustom 切换数据目录。dir 为空串表示恢复默认；migrate=true 时
+// 把当前目录的 data.db 和 files/ 整棵复制过去，否则直接在新目录开库
+// （新目录已有数据则原样接管，方便指回旧副本）。
+func (p *plugin) StorageSetCustom(params json.RawMessage) (any, *dbxpluginsdk.PluginError) {
+	var in struct {
+		Dir     string `json:"dir"`
+		Migrate bool   `json:"migrate"`
+	}
+	if e := decode(params, &in); e != nil {
+		return nil, e
+	}
+	def := defaultDataDir()
+	cur := p.store.dataDir
+	target := strings.TrimSpace(in.Dir)
+	if target == "" {
+		target = def
+	} else {
+		abs, perr := validateWritableDir(target)
+		if perr != nil {
+			return nil, perr
+		}
+		target = abs
+	}
+	if target == cur {
+		// 目录没变，只是补写/清除指针
+		if target == def {
+			os.Remove(pointerPath(def))
+		} else {
+			if err := writePointer(def, target); err != nil {
+				return nil, internalError(err)
+			}
+		}
+		return p.StorageGetInfo()
+	}
+
+	if in.Migrate {
+		// 先把 WAL 里的内容 checkpoint 回主文件，保证只拷 data.db 也不丢数据。
+		p.store.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		if err := copyDirData(cur, target); err != nil {
+			return nil, invalidParams("migrate failed: " + err.Error())
+		}
+	}
+
+	if target == def {
+		os.Remove(pointerPath(def))
+	} else {
+		if err := writePointer(def, target); err != nil {
+			return nil, internalError(err)
+		}
+	}
+	if perr := p.swapStore(target); perr != nil {
+		return nil, perr
+	}
+	return p.StorageGetInfo()
+}
+
+func writePointer(defaultDir, customDir string) error {
+	b, err := json.Marshal(map[string]string{"customDir": customDir})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(pointerPath(defaultDir), b, 0o600)
+}
+
+// swapStore 关掉旧库、在新目录开库并替换。Handle 持锁调用，安全。
+func (p *plugin) swapStore(dir string) *dbxpluginsdk.PluginError {
+	st, err := OpenStore(dir)
+	if err != nil {
+		return internalError(err)
+	}
+	old := p.store
+	p.store = st
+	old.Close()
+	return nil
+}
+
+// copyDirData 把源目录的 data.db*、files/、ui-storage.json 复制到目标目录。
+// settings.json 不拷（指针只属于默认目录，拷过去会造成误读）。
+func copyDirData(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return err
+	}
+	for _, name := range []string{"data.db", "data.db-wal", "data.db-shm", "ui-storage.json"} {
+		if err := copyFileIfExists(filepath.Join(src, name), filepath.Join(dst, name)); err != nil {
+			return err
+		}
+	}
+	srcFiles := filepath.Join(src, "files")
+	if _, err := os.Stat(srcFiles); err == nil {
+		if err := copyTree(srcFiles, filepath.Join(dst, "files")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyFileIfExists(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return nil // 源文件不存在不算错误（比如没有 ui-storage.json）
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, info.Mode())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func copyTree(src, dst string) error {
+	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		// 跳过上传残留的临时文件，拷过去也是垃圾
+		if strings.HasSuffix(info.Name(), ".part") {
+			return nil
+		}
+		return copyFileIfExists(path, target)
+	})
+}

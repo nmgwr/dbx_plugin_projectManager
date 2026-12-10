@@ -1,0 +1,73 @@
+{
+  "$schema": "https://raw.githubusercontent.com/t8y2/dbx/main/plugins/manifest.schema.json",
+  "manifest_version": 1,
+  "id": "com.nmgjiahang.dbx-plugin-pm",
+  "name": "轻量项目管理",
+  "version": "0.7.1",
+  "publisher": "nmgjiahang",
+  "description": "DBX 内的轻量项目管理：工作空间、任务看板、Markdown 文档、资料文件。",
+  "icon": "assets/plugin.png",
+  "source": "https://github.com/nmgwr/dbx_plugin_projectManager",
+  "homepage": "https://github.com/nmgwr/dbx_plugin_projectManager/issues",
+  "permissions": [
+    "host.workbench",
+    "host.storage",
+    "host.ai",
+    "host.observe:ai",
+    "host.events"
+  ],
+  "engines": {
+    "dbx": ">=0.5.68",
+    "host_api": "1"
+  },
+  "entrypoints": {
+    "backend": {
+      "protocol_versions": [
+        1
+      ],
+      "transport": "stdio-jsonl",
+      "executable": "bin/dbx-plugin-pm"
+    },
+    "ui": {
+      "root": "ui",
+      "entry": "ui/index.html"
+    }
+  },
+  "contributions": [
+    {
+      "type": "workbench",
+      "id": "com.nmgjiahang.dbx-plugin-pm.main",
+      "label": "轻量项目管理",
+      "description": "工作空间、任务看板、Markdown 文档与资料文件管理。",
+      "icon": "assets/plugin.png"
+    },
+    {
+      "type": "mcp",
+      "id": "com.nmgjiahang.dbx-plugin-pm.tools",
+      "description": "轻量项目管理：工作空间的看板、文档、资料读写工具",
+      "ai_tools": true
+    }
+  ],
+  "localizations": {
+    "zh-CN": {
+      "name": "轻量项目管理",
+      "description": "DBX 内的轻量项目管理：工作空间、任务看板、Markdown 文档、资料文件。",
+      "contributions": {
+        "com.nmgjiahang.dbx-plugin-pm.main": {
+          "label": "轻量项目管理",
+          "description": "工作空间、任务看板、Markdown 文档与资料文件管理。"
+        }
+      }
+    },
+    "en": {
+      "name": "Light PM",
+      "description": "Lightweight project management in DBX: workspaces, task boards, Markdown docs and files.",
+      "contributions": {
+        "com.nmgjiahang.dbx-plugin-pm.main": {
+          "label": "Light PM",
+          "description": "Workspaces, task boards, Markdown docs and files."
+        }
+      }
+    }
+  }
+}

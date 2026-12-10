@@ -1,0 +1,13 @@
+{
+  "name": "轻量项目管理",
+  "description": "DBX 内的轻量项目管理：工作空间、任务看板、Markdown 文档、资料文件。",
+  "icon": "assets/plugin.svg",
+  "license": "MIT",
+  "releaseNotes": "Initial release.",
+  "localizations": {
+    "zh-CN": {
+      "name": "轻量项目管理",
+      "description": "DBX 内的轻量项目管理：工作空间、任务看板、Markdown 文档、资料文件。"
+    }
+  }
+}

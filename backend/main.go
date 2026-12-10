@@ -1,0 +1,234 @@
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	dbxpluginsdk "github.com/t8y2/dbx/plugins/sdk/go/dbx-plugin-sdk"
+)
+
+// defaultDataDir 是宿主下发的插件数据目录；开发宿主不下发时落到用户缓存目录，
+// 保证 dbx-plugin dev 里也能持久化联调。
+func defaultDataDir() string {
+	if dir := dbxpluginsdk.DataDir(); dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			return dir
+		}
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		log.Fatal("plugin data directory unavailable: ", err)
+	}
+	dir := filepath.Join(cache, "com.nmgjiahang.dbx-plugin-pm")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Fatal("plugin data directory unavailable: ", err)
+	}
+	return dir
+}
+
+// resolveDataDir 支持自定义存储位置：默认目录里的 settings.json 指针存在
+// 且目录可用时用之，否则回退默认目录（见 backend/service_storage.go）。
+func resolveDataDir() string {
+	def := defaultDataDir()
+	if custom := readCustomDir(def); custom != "" {
+		if err := os.MkdirAll(custom, 0o700); err == nil {
+			return custom
+		}
+	}
+	return def
+}
+
+// plugin 持有数据访问层并把 JSON-RPC 方法分发给 service 层。
+// service 层的方法签名与未来云端 REST API 一一对应，UI 不感知存储细节。
+type plugin struct {
+	mu    sync.Mutex
+	store *Store
+}
+
+func (p *plugin) Handle(
+	_ dbxpluginsdk.RequestContext,
+	method string,
+	params json.RawMessage,
+	emitter *dbxpluginsdk.Emitter,
+) (any, *dbxpluginsdk.PluginError) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	svc := &Service{store: p.store}
+	switch method {
+	// 工作空间
+	case "workspace/list":
+		return svc.WorkspaceList()
+	case "workspace/create":
+		return svc.WorkspaceCreate(params)
+	case "workspace/update":
+		return svc.WorkspaceUpdate(params)
+	case "workspace/archive":
+		return svc.WorkspaceArchive(params)
+	case "workspace/delete":
+		return svc.WorkspaceDelete(params)
+	// 看板列
+	case "column/list":
+		return svc.ColumnList(params)
+	case "column/create":
+		return svc.ColumnCreate(params)
+	case "column/update":
+		return svc.ColumnUpdate(params)
+	case "column/delete":
+		return svc.ColumnDelete(params)
+	case "column/reorder":
+		return svc.ColumnReorder(params)
+	// 任务
+	case "task/list":
+		return svc.TaskList(params)
+	case "task/create":
+		return svc.TaskCreate(params)
+	case "task/update":
+		return svc.TaskUpdate(params)
+	case "task/move":
+		return svc.TaskMove(params)
+	case "task/delete":
+		return svc.TaskDelete(params)
+	case "task/detail":
+		return svc.TaskDetail(params)
+	// 子任务
+	case "subtask/create":
+		return svc.SubtaskCreate(params)
+	case "subtask/toggle":
+		return svc.SubtaskToggle(params)
+	case "subtask/delete":
+		return svc.SubtaskDelete(params)
+	// 评论
+	case "comment/create":
+		return svc.CommentCreate(params)
+	case "comment/delete":
+		return svc.CommentDelete(params)
+	// 标签
+	case "label/list":
+		return svc.LabelList(params)
+	case "label/create":
+		return svc.LabelCreate(params)
+	case "label/delete":
+		return svc.LabelDelete(params)
+	case "task/setLabels":
+		return svc.TaskSetLabels(params)
+	// 文档
+	case "doc/tree":
+		return svc.DocTree(params)
+	case "doc/get":
+		return svc.DocGet(params)
+	case "doc/create":
+		return svc.DocCreate(params)
+	case "doc/update":
+		return svc.DocUpdate(params)
+	case "doc/move":
+		return svc.DocMove(params)
+	case "doc/delete":
+		return svc.DocDelete(params)
+	// 通用关联
+	case "link/list":
+		return svc.LinkList(params)
+	case "link/add":
+		return svc.LinkAdd(params)
+	case "link/remove":
+		return svc.LinkRemove(params)
+	// 资料
+	case "asset/tree":
+		return svc.AssetTree(params)
+	case "asset/createFolder":
+		return svc.AssetCreateFolder(params)
+	case "asset/rename":
+		return svc.AssetRename(params)
+	case "asset/move":
+		return svc.AssetMove(params)
+	case "asset/delete":
+		return svc.AssetDelete(params)
+	case "asset/uploadBegin":
+		return svc.AssetUploadBegin(params)
+	case "asset/uploadChunk":
+		return svc.AssetUploadChunk(params)
+	case "asset/uploadFinish":
+		return svc.AssetUploadFinish(params)
+	case "asset/uploadCancel":
+		return svc.AssetUploadCancel(params)
+	case "asset/downloadChunk":
+		return svc.AssetDownloadChunk(params)
+	case "asset/preview":
+		return svc.AssetPreview(params)
+	case "asset/open":
+		return svc.AssetOpen(params)
+	// 存储位置（走 plugin 方法：需要换 store）
+	case "storage/getInfo":
+		return p.StorageGetInfo()
+	case "storage/setCustom":
+		return p.StorageSetCustom(params)
+	// 系统
+	case "system/pickDirectory":
+		return svc.SystemPickDirectory(params)
+	// 概览统计
+	case "stats/workspace":
+		return svc.StatsWorkspace(params)
+	// MCP 工具面（向 DBX 内置 AI 助手暴露，doc/AI功能规划.md）
+	case "mcp/tools":
+		return svc.MCPTools(params)
+	case "mcp/call":
+		return svc.MCPCall(params)
+	// AI Agent 循环的内容读取通道
+	case "asset/readText":
+		return svc.AssetReadText(params)
+	// AI 全文检索（v3：确定性检索代替模型规划）
+	case "ai/search":
+		return svc.AISearch(params)
+	// Agent 写接口（前端按"需我确认/完全自动"门禁）
+	case "ai/createTask":
+		return svc.AiCreateTask(params)
+	case "ai/createDoc":
+		return svc.AiCreateDoc(params)
+	case "ai/addLink":
+		return svc.AiAddLink(params)
+	case "ai/log":
+		return svc.AILog(params)
+	// AI 助手：任务栏目范围裁剪与历史会话
+	case "ai/linkedIds":
+		return svc.AiLinkedIDs(params)
+	case "ai/sessionSave":
+		return svc.AiSessionSave(params)
+	case "ai/sessionList":
+		return svc.AiSessionList(params)
+	case "ai/sessionGet":
+		return svc.AiSessionGet(params)
+	case "ai/sessionDelete":
+		return svc.AiSessionDelete(params)
+	default:
+		// 宿主观测事件等未知方法：识别信封 {kind:"ai.*", payload} 并转发给工作台 UI（排查经验 #18）
+		var env struct {
+			Kind    string          `json:"kind"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(params, &env) == nil && strings.HasPrefix(env.Kind, "ai.") {
+			emitter.Event("ai/observe", map[string]any{"kind": env.Kind, "payload": env.Payload})
+			return map[string]any{"ok": true}, nil
+		}
+		return nil, dbxpluginsdk.MethodNotFound(method)
+	}
+}
+
+func main() {
+	store, err := OpenStore(resolveDataDir())
+	if err != nil {
+		log.Fatal(err)
+	}
+	metadata := dbxpluginsdk.Metadata{
+		ID:           "com.nmgjiahang.dbx-plugin-pm",
+		Version:      "0.7.1",
+		Capabilities: []string{},
+	}
+	server := dbxpluginsdk.NewServer(metadata, &plugin{store: store})
+	if err := server.Serve(); err != nil {
+		log.Fatal(err)
+	}
+}
