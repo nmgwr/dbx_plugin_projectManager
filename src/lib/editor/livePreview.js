@@ -4,6 +4,141 @@
 
 import { Decoration, EditorView, ViewPlugin, WidgetType } from "@codemirror/view";
 import { syntaxTree } from "@codemirror/language";
+import { StateEffect, StateField } from "@codemirror/state";
+import { rpc } from "../bridge.js";
+
+// 图片异步加载完成后触发装饰重建
+export const imageRefresh = StateEffect.define();
+
+// ---- 表格 widget：光标不在表格内时整体渲染成 HTML 表格 ----
+class TableWidget extends WidgetType {
+  constructor(text) {
+    super();
+    this.text = text;
+  }
+  eq(other) {
+    return other instanceof TableWidget && other.text === this.text;
+  }
+  splitRow(line) {
+    let t = line.trim();
+    if (t.startsWith("|")) t = t.slice(1);
+    if (t.endsWith("|")) t = t.slice(0, -1);
+    return t.split("|").map((c) => c.trim());
+  }
+  isSep(line) {
+    return /^\|?[\s:|-]+\|[\s:|-]*$/.test(line.trim()) && line.includes("-");
+  }
+  toDOM() {
+    const lines = this.text.split("\n").filter((l) => l.trim());
+    const table = document.createElement("table");
+    table.className = "cm-lp-tbl";
+    if (lines.length >= 2 && this.isSep(lines[1])) {
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      for (const c of this.splitRow(lines[0])) {
+        const th = document.createElement("th");
+        th.textContent = c;
+        htr.appendChild(th);
+      }
+      thead.appendChild(htr);
+      table.appendChild(thead);
+      const tbody = document.createElement("tbody");
+      for (const line of lines.slice(2)) {
+        const tr = document.createElement("tr");
+        for (const c of this.splitRow(line)) {
+          const td = document.createElement("td");
+          td.textContent = c;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+    } else {
+      // 语法上不是完整表格（缺分隔行），原样展示文本
+      const tbody = document.createElement("tbody");
+      for (const line of lines) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.textContent = line;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+    }
+    return table;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
+// ---- 图片 widget：光标不在该行时把 ![alt](src) 渲染成图片 ----
+// dbx-img: 引用走 RPC 取 dataUrl（缓存在本模块）；http(s)/data: 直接渲染。
+const imageCache = new Map(); // ref -> "loading" | "error" | dataUrl
+
+// 刚插入的图片本地就有数据，直接预热进缓存，省一次 RPC 往返（排查粘贴卡顿）
+export function primeImage(ref, dataUrl) {
+  if (ref && dataUrl) imageCache.set(ref, dataUrl);
+}
+
+class ImageWidget extends WidgetType {
+  constructor(src, alt, view) {
+    super();
+    this.src = src;
+    this.alt = alt;
+    this.view = view;
+    // 解析状态必须进 eq 标识：否则异步加载完成后 CM 因 eq 命中复用旧 DOM，图片永远不出来
+    if (/^(https?:|data:)/i.test(src)) {
+      this.state = src;
+    } else if (src.startsWith("dbx-img:")) {
+      const cached = imageCache.get(src);
+      if (cached === undefined) {
+        this.state = "loading";
+        imageCache.set(src, "loading");
+        rpc("doc/imageGet", { ref: src })
+          .then((res) => imageCache.set(src, res.dataUrl ?? "error"))
+          .catch(() => imageCache.set(src, "error"))
+          .finally(() => view.dispatch({ effects: imageRefresh.of(null) }));
+      } else {
+        this.state = cached; // "loading" | "error" | dataUrl
+      }
+    } else {
+      this.state = "external";
+    }
+  }
+  eq(other) {
+    return other instanceof ImageWidget && other.src === this.src && other.alt === this.alt && other.state === this.state;
+  }
+  toDOM() {
+    const wrap = document.createElement("span");
+    wrap.className = "cm-lp-imgwrap";
+    if (this.state === "error" || this.state === "external") {
+      wrap.classList.add("cm-lp-imgerror");
+      wrap.textContent = this.state === "error" ? `🖼 ${this.alt || this.src}（图片加载失败）` : `🖼 ${this.alt || this.src}`;
+      return wrap;
+    }
+    if (this.state === "loading") {
+      wrap.classList.add("cm-lp-imgloading");
+      wrap.textContent = this.alt || "…";
+      return wrap;
+    }
+    const img = document.createElement("img");
+    img.alt = this.alt || "";
+    img.className = "cm-lp-img";
+    img.src = this.state;
+    wrap.appendChild(img);
+    if (this.alt) {
+      const cap = document.createElement("span");
+      cap.className = "cm-lp-imgcap";
+      cap.textContent = this.alt;
+      wrap.appendChild(cap);
+    }
+    return wrap;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
 
 // ---- 无序列表 bullet widget：非光标行把 -/*/+ 渲染成 • ----
 class BulletWidget extends WidgetType {
@@ -86,6 +221,9 @@ function buildDecorations(view) {
     "HeaderMark", "EmphasisMark", "CodeMark", "LinkMark", "QuoteMark", "StrikethroughMark",
   ]);
 
+  // 代码块范围（==高亮== 的正则扫描要避开）
+  const codeRanges = [];
+
   for (const { from: vFrom, to: vTo } of view.visibleRanges) {
     syntaxTree(view.state).iterate({
       from: vFrom,
@@ -117,6 +255,7 @@ function buildDecorations(view) {
             if (!active) markDecos.push(Decoration.mark({ class: "cm-lp-code" }).range(from, to));
             break;
           case "FencedCode":
+            codeRanges.push([from, to]);
             if (!active) lineDecos.push(Decoration.line({ class: "cm-lp-codeblock" }).range(from));
             break;
           case "Blockquote":
@@ -176,9 +315,30 @@ function buildDecorations(view) {
             }
             break;
           }
-          case "Table":
-            if (!active) lineDecos.push(Decoration.line({ class: "cm-lp-table" }).range(from));
-            break;
+          case "Table": {
+            if (!active) {
+              // 光标在表格外：整体替换成渲染好的表格（块级 widget 可以跨行）。
+              // 范围扩到整行边界（块级替换必须覆盖整行），并 return false 不再深入子节点——
+              // 表格内的行内样式/链接若再生成 replace 装饰会与块级替换重叠，CM6 直接抛异常（排查经验 #32）
+              const fromLine = view.state.doc.lineAt(from);
+              const toLine = view.state.doc.lineAt(to);
+              const text = view.state.sliceDoc(fromLine.from, toLine.to);
+              widgets.push(Decoration.replace({ widget: new TableWidget(text), block: true }).range(fromLine.from, toLine.to));
+            }
+            return false;
+          }
+          case "Image": {
+            if (active) break;
+            const urlNode = node.node.getChild("URL");
+            const src = urlNode ? view.state.sliceDoc(urlNode.from, urlNode.to) : "";
+            // alt 文本：节点文本 ![alt](src) 取 [] 内部分
+            const raw = view.state.sliceDoc(from, to);
+            const altMatch = raw.match(/^!\[([^\]]*)\]/);
+            widgets.push(
+              Decoration.replace({ widget: new ImageWidget(src, altMatch?.[1] ?? "", view) }).range(from, to),
+            );
+            return false;
+          }
           default:
             break;
         }
@@ -190,23 +350,77 @@ function buildDecorations(view) {
     });
   }
 
+  // ==高亮标记==：GFM 语法树不认这个扩展，按行正则扫描（避开代码块）。
+  // 光标不在该行时隐藏 == 并给正文加底色。
+  for (const { from: vFrom, to: vTo } of view.visibleRanges) {
+    const startLine = view.state.doc.lineAt(vFrom);
+    const endLine = view.state.doc.lineAt(vTo);
+    for (let num = startLine.number; num <= endLine.number; num++) {
+      const line = view.state.doc.line(num);
+      if (codeRanges.some(([a, b]) => line.from < b && line.to > a)) continue;
+      if (!line.text.includes("==")) continue;
+      const active = isActiveLine(sel, line.from, line.to);
+      const re = /==([^=\n]+)==/g;
+      let m;
+      while ((m = re.exec(line.text)) !== null) {
+        const openAt = line.from + m.index;
+        const closeAt = openAt + m[0].length - 2;
+        if (!active) {
+          hideDecos.push(Decoration.replace({}).range(openAt, openAt + 2));
+          hideDecos.push(Decoration.replace({}).range(closeAt, closeAt + 2));
+          markDecos.push(Decoration.mark({ class: "cm-lp-highlight" }).range(openAt + 2, closeAt));
+        }
+      }
+    }
+  }
+
   return Decoration.set([...lineDecos, ...markDecos, ...hideDecos, ...widgets], true);
 }
 
+const decorationsEffect = StateEffect.define();
+
+const decorationField = StateField.define({
+  create() {
+    return Decoration.none;
+  },
+  update(value, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(decorationsEffect)) return effect.value;
+    }
+    return tr.docChanged ? value.map(tr.changes) : value;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+
 export function livePreview() {
-  return ViewPlugin.fromClass(
-    class {
-      constructor(view) {
-        this.decorations = buildDecorations(view);
-      }
-      update(u) {
-        if (u.docChanged || u.selectionSet || u.viewportChanged) {
-          this.decorations = buildDecorations(u.view);
+  return [
+    decorationField,
+    ViewPlugin.fromClass(
+      class {
+        constructor(view) {
+          this.scheduled = false;
+          this.destroyed = false;
+          this.schedule(view);
         }
-      }
-    },
-    { decorations: (v) => v.decorations },
-  );
+        update(u) {
+          const imgRefresh = u.transactions.some((tr) => tr.effects.some((e) => e.is(imageRefresh)));
+          if (u.docChanged || u.selectionSet || u.viewportChanged || imgRefresh) this.schedule(u.view);
+        }
+        schedule(view) {
+          if (this.scheduled || this.destroyed) return;
+          this.scheduled = true;
+          queueMicrotask(() => {
+            this.scheduled = false;
+            if (this.destroyed) return;
+            view.dispatch({ effects: decorationsEffect.of(buildDecorations(view)) });
+          });
+        }
+        destroy() {
+          this.destroyed = true;
+        }
+      },
+    ),
+  ];
 }
 
 // Live Preview 配套样式（颜色跟随 DBX 主题 token）
@@ -222,6 +436,11 @@ export function livePreviewTheme() {
     ".cm-lp-strong": { "font-weight": "700" },
     ".cm-lp-em": { "font-style": "italic" },
     ".cm-lp-strike": { "text-decoration": "line-through", opacity: "0.6" },
+    ".cm-lp-highlight": {
+      "background": "color-mix(in srgb, #eab308 30%, transparent)",
+      "border-radius": "2px",
+      "padding": "0 1px",
+    },
     ".cm-lp-code": {
       "background": "color-mix(in srgb, var(--color-primary, #2563eb) 10%, transparent)",
       "border-radius": "3px",
@@ -268,6 +487,59 @@ export function livePreviewTheme() {
     ".cm-lp-table": {
       "font-family": "var(--font-mono, monospace)",
       "font-size": "12px",
+    },
+    ".cm-lp-tbl": {
+      "border-collapse": "collapse",
+      "margin": "6px 0",
+      "font-size": "12.5px",
+      "display": "inline-table",
+    },
+    ".cm-lp-tbl th, .cm-lp-tbl td": {
+      "border": "1px solid var(--color-border, #d4d4d8)",
+      "padding": "4px 10px",
+      "text-align": "left",
+    },
+    ".cm-lp-tbl th": {
+      "background": "color-mix(in srgb, var(--color-primary, #2563eb) 7%, transparent)",
+      "font-weight": "600",
+    },
+    ".cm-lp-imgwrap": {
+      "display": "inline-flex",
+      "flex-direction": "column",
+      "gap": "2px",
+      "margin": "4px 0",
+      "width": "100%",
+      "max-width": "100%",
+      "vertical-align": "top",
+    },
+    ".cm-lp-img": {
+      "display": "block",
+      "width": "100%",
+      "height": "auto",
+      "max-width": "100%",
+      "box-sizing": "border-box",
+      "border-radius": "6px",
+      "border": "1px solid var(--color-border, #e4e4e7)",
+    },
+    ".cm-lp-imgcap": {
+      "font-size": "11px",
+      "opacity": "0.55",
+    },
+    ".cm-lp-imgloading": {
+      "min-height": "28px",
+      "min-width": "80px",
+      "background": "color-mix(in srgb, var(--color-muted, #f4f4f5) 80%, transparent)",
+      "border-radius": "6px",
+      "font-size": "12px",
+      "opacity": "0.55",
+      "padding": "4px 8px",
+    },
+    ".cm-lp-imgerror": {
+      "font-size": "12px",
+      "opacity": "0.6",
+      "border": "1px dashed var(--color-border, #d4d4d8)",
+      "border-radius": "6px",
+      "padding": "4px 8px",
     },
     ".cm-lp-collapsed": { "line-height": "0.3", "min-height": "2px" },
   });

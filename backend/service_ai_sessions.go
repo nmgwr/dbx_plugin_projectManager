@@ -117,3 +117,20 @@ func (s *Service) AiSessionDelete(params json.RawMessage) (any, *dbxpluginsdk.Pl
 	}
 	return map[string]any{"ok": true}, nil
 }
+
+// AiSessionClear 软删除某工作空间的全部历史会话。
+func (s *Service) AiSessionClear(params json.RawMessage) (any, *dbxpluginsdk.PluginError) {
+	var in struct {
+		WorkspaceID string `json:"workspaceId"`
+	}
+	if e := decode(params, &in); e != nil {
+		return nil, e
+	}
+	if in.WorkspaceID == "" {
+		return nil, invalidParams("workspaceId is required")
+	}
+	if _, err := s.store.db.Exec(`UPDATE ai_sessions SET deleted_at = ? WHERE workspace_id = ? AND deleted_at IS NULL`, now(), in.WorkspaceID); err != nil {
+		return nil, internalError(err)
+	}
+	return map[string]any{"ok": true}, nil
+}

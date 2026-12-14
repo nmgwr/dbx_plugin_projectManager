@@ -108,6 +108,7 @@ export const ALL_TOOLS = [
   { id: "bold", icon: "B", run: (v) => wrap(v, "**") },
   { id: "italic", icon: "I", run: (v) => wrap(v, "*") },
   { id: "strike", icon: "S̶", run: (v) => wrap(v, "~~") },
+  { id: "mark", icon: "M", run: (v) => wrap(v, "==") },
   { id: "ul", icon: "•≡", run: (v) => linePrefix(v, "- ") },
   { id: "ol", icon: "1≡", run: (v) => linePrefix(v, "1. ") },
   { id: "task", icon: "☑", run: (v) => linePrefix(v, "- [ ] ") },
@@ -115,6 +116,7 @@ export const ALL_TOOLS = [
   { id: "code", icon: "</>", run: (v) => wrap(v, "`") },
   { id: "codeblock", icon: "{ }", run: (v) => insertBlock(v, "\n```\n\n```\n") },
   { id: "link", icon: "🔗", kind: "link" },
+  { id: "image", icon: "🖼", kind: "image" }, // 选图/粘贴插图，存 数据目录/files/images/，逻辑在 MdEditor
   { id: "table", icon: "▦", run: (v) => insertBlock(v, "\n|  |  |\n| --- | --- |\n|  |  |\n") },
   { id: "hr", icon: "—", run: (v) => insertBlock(v, "\n\n---\n\n") },
 ];

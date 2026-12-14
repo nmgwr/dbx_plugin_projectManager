@@ -92,7 +92,10 @@ export async function selectWorkspace(id) {
   await loadBoard(id);
 }
 
+let boardRequestSeq = 0;
+
 export async function loadBoard(workspaceId) {
+  const seq = ++boardRequestSeq;
   app.boardLoading = true;
   try {
     const [{ columns }, { tasks }, { docs }, { folders, files }] = await Promise.all([
@@ -101,13 +104,14 @@ export async function loadBoard(workspaceId) {
       rpc("doc/tree", { workspaceId }),
       rpc("asset/tree", { workspaceId }),
     ]);
+    if (seq !== boardRequestSeq || app.activeId !== workspaceId) return;
     app.columns = columns.sort((a, b) => a.sort - b.sort);
     app.tasks = tasks;
     app.docTree = docs;
     app.assetFolders = folders;
     app.assetFiles = files;
   } finally {
-    app.boardLoading = false;
+    if (seq === boardRequestSeq) app.boardLoading = false;
   }
 }
 

@@ -3,7 +3,7 @@
   import { onMount } from "svelte";
   import { app, openDoc, createDocNode, renameDoc, deleteDocNode, saveDocContent, moveDocNode } from "./store.svelte.js";
   import { t, tf } from "./i18n.js";
-  import { loadUiState, saveUiState } from "./bridge.js";
+  import { loadUiState, saveUiState, fileTransfer } from "./bridge.js";
   import MdEditor from "./MdEditor.svelte";
   import ContextMenu from "./ContextMenu.svelte";
   import { ALL_TOOLS } from "./editor/tools.js";
@@ -146,13 +146,40 @@
     if (e.key === "Escape") cancel?.();
   }
 
+  // 当前编辑内容（字数统计用；编辑器内变化即时反映）
+  let curContent = $state("");
+  $effect(() => {
+    curContent = app.activeDoc?.content ?? "";
+  });
+  const wordCount = $derived(curContent.replace(/\s/g, "").length);
+
   function onContentChange(v) {
+    curContent = v;
     dirty = true;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(async () => {
       if (app.activeDoc) await saveDocContent(app.activeDoc.doc.id, v);
       dirty = false;
     }, 800);
+  }
+
+  // 导出当前文档为 .md（系统保存对话框）
+  async function exportDoc() {
+    const ft = fileTransfer();
+    if (!ft?.beginSave || !app.activeDoc) return;
+    const name = (app.activeDoc.doc.title || t("untitledDoc")) + ".md";
+    const bytes = new TextEncoder().encode(curContent);
+    const target = await ft.beginSave({ name, size: bytes.length, contentType: "text/markdown" });
+    if (!target) return;
+    try {
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      await ft.write(target.handleId, 0, btoa(bin));
+      await ft.finish(target.handleId);
+    } catch (e) {
+      try { await ft.cancel(target.handleId); } catch { /* 忽略 */ }
+      throw e;
+    }
   }
 
   function relTime(iso) {
@@ -358,7 +385,8 @@
         />
         <span class="doc-meta">
           {#if dirty}<span class="dot-dirty" title={t("unsaved")}>●</span>{/if}
-          {t("editedAt")} {relTime(app.activeDoc.doc.updatedAt)}
+          {tf("wordCount", { n: wordCount })} · {t("editedAt")} {relTime(app.activeDoc.doc.updatedAt)}
+          <button class="doc-export" title={t("exportDocHint")} onclick={exportDoc}>{t("exportDoc")}</button>
         </span>
       </div>
       {#key app.activeDoc.doc.id}
@@ -504,7 +532,12 @@
     border-radius: var(--radius-md, 6px); padding: 3px 6px;
   }
   .doc-title:focus { background: color-mix(in srgb, var(--color-primary, #2563eb) 8%, transparent); }
-  .doc-meta { font-size: 11px; opacity: 0.5; white-space: nowrap; }
+  .doc-meta { font-size: 11px; opacity: 0.5; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
+  .doc-export {
+    border: 1px solid var(--color-border, #d4d4d8); background: none; cursor: pointer;
+    font-size: 11px; padding: 1px 8px; border-radius: 8px; opacity: 0.8; color: inherit;
+  }
+  .doc-export:hover { border-color: var(--color-primary, #2563eb); opacity: 1; }
   .dot-dirty { color: #d97706; margin-right: 4px; }
 
   .doc-empty {

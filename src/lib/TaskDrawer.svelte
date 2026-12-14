@@ -12,6 +12,7 @@
     linkDoc, unlinkDoc, openDocInTab,
     linkAsset, unlinkAsset, openAssetInTab,
   } from "./store.svelte.js";
+  import { filterLinkCandidates, docLinkTreeRows, assetLinkTreeRows } from "./linkPicker.js";
 
   let newSubtask = $state("");
   let newComment = $state("");
@@ -22,25 +23,21 @@
   let managingLabels = $state(false);
   let linkOpen = $state(false);
   let linkSearch = $state("");
+  let linkExpanded = $state(new Set());
+  let docLinkRoot;
   let assetLinkOpen = $state(false);
   let assetLinkSearch = $state("");
+  let assetLinkExpanded = $state(new Set());
+  let assetLinkRoot;
 
   const d = $derived(app.drawer);
   const priorities = ["none", "low", "medium", "high", "urgent"];
   const labelPalette = ["#7c3aed", "#2563eb", "#16a34a", "#d97706", "#dc2626", "#0891b2", "#db2777"];
 
-  // 关联文档下拉候选：非文件夹、未关联、按关键字过滤
-  const linkCandidates = $derived(
-    app.docTree
-      .filter((x) => !x.isFolder && !d?.linkedDocs.some((l) => l.id === x.id))
-      .filter((x) => !linkSearch || x.title.toLowerCase().includes(linkSearch.toLowerCase())),
-  );
-
-  const assetCandidates = $derived(
-    app.assetFiles
-      .filter((x) => !d?.linkedAssets.some((l) => l.id === x.id))
-      .filter((x) => !assetLinkSearch || x.name.toLowerCase().includes(assetLinkSearch.toLowerCase())),
-  );
+  const linkCandidates = $derived(filterLinkCandidates(app.docTree.filter((x) => !x.isFolder), d?.linkedDocs, linkSearch, "title"));
+  const assetCandidates = $derived(filterLinkCandidates(app.assetFiles, d?.linkedAssets, assetLinkSearch, "name"));
+  const docRows = $derived(docLinkTreeRows(app.docTree, d?.linkedDocs, linkExpanded));
+  const assetRows = $derived(assetLinkTreeRows(app.assetFolders, app.assetFiles, d?.linkedAssets, assetLinkExpanded));
 
   const subtaskProgress = $derived(
     d && d.subtasks.length > 0
@@ -58,6 +55,12 @@
     managingLabels = false;
     confirmingDelete = false;
     confirmingLabelId = null;
+    linkOpen = false;
+    linkSearch = "";
+    linkExpanded = new Set();
+    assetLinkOpen = false;
+    assetLinkSearch = "";
+    assetLinkExpanded = new Set();
   });
 
   function relTime(iso) {
@@ -102,12 +105,46 @@
     if (e.target === e.currentTarget) closeTask();
   }
 
+  function toggleExpanded(kind, id) {
+    const current = kind === "doc" ? linkExpanded : assetLinkExpanded;
+    const next = new Set(current);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    if (kind === "doc") linkExpanded = next;
+    else assetLinkExpanded = next;
+  }
+
+  function toggleLinkPicker(kind) {
+    if (kind === "doc") {
+      linkOpen = !linkOpen;
+      linkSearch = "";
+      linkExpanded = new Set();
+      assetLinkOpen = false;
+    } else {
+      assetLinkOpen = !assetLinkOpen;
+      assetLinkSearch = "";
+      assetLinkExpanded = new Set();
+      linkOpen = false;
+    }
+  }
+
+  function onWindowPointerDown(e) {
+    if (linkOpen && !docLinkRoot?.contains(e.target)) linkOpen = false;
+    if (assetLinkOpen && !assetLinkRoot?.contains(e.target)) assetLinkOpen = false;
+  }
+
   function onWindowKeydown(e) {
-    if (e.key === "Escape" && app.drawer) closeTask();
+    if (e.key !== "Escape") return;
+    if (linkOpen || assetLinkOpen) {
+      linkOpen = false;
+      assetLinkOpen = false;
+      return;
+    }
+    if (app.drawer) closeTask();
   }
 </script>
 
-<svelte:window onkeydown={onWindowKeydown} />
+<svelte:window onkeydown={onWindowKeydown} onpointerdown={onWindowPointerDown} />
 
 {#if d}
   <div class="overlay" role="presentation" onpointerdown={onOverlayPointerDown}>
@@ -288,23 +325,49 @@
               {/each}
             </ul>
           {/if}
-          <div class="link-add">
-            <button class="label-chip ghost" onclick={() => { linkOpen = !linkOpen; linkSearch = ""; }}>＋ {t("addLink")}</button>
+          <div class="link-add" bind:this={docLinkRoot}>
+            <button class="label-chip ghost" onclick={() => toggleLinkPicker("doc")}>＋ {t("addLink")}</button>
             {#if linkOpen}
               <div class="link-pop">
-                {#if linkCandidates.length === 0 && !linkSearch && app.docTree.filter((x) => !x.isFolder).length === 0}
+                {#if app.docTree.filter((x) => !x.isFolder).length === 0}
                   <div class="link-empty">{t("noDocOptions")}</div>
                 {:else}
                   <!-- svelte-ignore a11y_autofocus -->
                   <input class="link-search" autofocus placeholder={t("searchDocs")} bind:value={linkSearch} />
                   <ul class="link-candidates">
-                    {#each linkCandidates as cand (cand.id)}
-                      <li>
-                        <button class="cand" onclick={() => { linkDoc(cand.id); linkOpen = false; }}>📄 {cand.title}</button>
-                      </li>
-                    {/each}
-                    {#if linkCandidates.length === 0}
-                      <li class="link-empty">{t("emptySearch")}</li>
+                    {#if linkSearch.trim()}
+                      {#each linkCandidates as cand (cand.id)}
+                        <li>
+                          <button class="cand" onclick={() => { linkDoc(cand.id); linkOpen = false; }}>📄 {cand.title}</button>
+                        </li>
+                      {/each}
+                      {#if linkCandidates.length === 0}
+                        <li class="link-empty">{t("emptySearch")}</li>
+                      {/if}
+                    {:else}
+                      {#each docRows as row (row.kind + ":" + row.node.id)}
+                        <li>
+                          {#if row.kind === "folder"}
+                            <button
+                              class="cand folder-cand"
+                              style:padding-left="{row.depth * 16 + 6}px"
+                              onclick={() => toggleExpanded("doc", row.node.id)}
+                            >
+                              <span class="tree-caret">{linkExpanded.has(row.node.id) ? "▾" : "▸"}</span>
+                              📁 {row.node.title}
+                            </button>
+                          {:else}
+                            <button
+                              class="cand"
+                              style:padding-left="{row.depth * 16 + 24}px"
+                              onclick={() => { linkDoc(row.node.id); linkOpen = false; }}
+                            >📄 {row.node.title}</button>
+                          {/if}
+                        </li>
+                      {/each}
+                      {#if docRows.length === 0}
+                        <li class="link-empty">{t("emptySearch")}</li>
+                      {/if}
                     {/if}
                   </ul>
                 {/if}
@@ -328,23 +391,49 @@
               {/each}
             </ul>
           {/if}
-          <div class="link-add">
-            <button class="label-chip ghost" onclick={() => { assetLinkOpen = !assetLinkOpen; assetLinkSearch = ""; }}>＋ {t("addAssetLink")}</button>
+          <div class="link-add" bind:this={assetLinkRoot}>
+            <button class="label-chip ghost" onclick={() => toggleLinkPicker("asset")}>＋ {t("addAssetLink")}</button>
             {#if assetLinkOpen}
               <div class="link-pop">
-                {#if assetCandidates.length === 0 && !assetLinkSearch && app.assetFiles.length === 0}
+                {#if app.assetFiles.length === 0}
                   <div class="link-empty">{t("noAssetOptions")}</div>
                 {:else}
                   <!-- svelte-ignore a11y_autofocus -->
                   <input class="link-search" autofocus placeholder={t("searchAssets")} bind:value={assetLinkSearch} />
                   <ul class="link-candidates">
-                    {#each assetCandidates as cand (cand.id)}
-                      <li>
-                        <button class="cand" onclick={() => { linkAsset(cand.id); assetLinkOpen = false; }}>📎 {cand.name}</button>
-                      </li>
-                    {/each}
-                    {#if assetCandidates.length === 0}
-                      <li class="link-empty">{t("emptySearch")}</li>
+                    {#if assetLinkSearch.trim()}
+                      {#each assetCandidates as cand (cand.id)}
+                        <li>
+                          <button class="cand" onclick={() => { linkAsset(cand.id); assetLinkOpen = false; }}>📎 {cand.name}</button>
+                        </li>
+                      {/each}
+                      {#if assetCandidates.length === 0}
+                        <li class="link-empty">{t("emptyAssetSearch")}</li>
+                      {/if}
+                    {:else}
+                      {#each assetRows as row (row.kind + ":" + row.node.id)}
+                        <li>
+                          {#if row.kind === "folder"}
+                            <button
+                              class="cand folder-cand"
+                              style:padding-left="{row.depth * 16 + 6}px"
+                              onclick={() => toggleExpanded("asset", row.node.id)}
+                            >
+                              <span class="tree-caret">{assetLinkExpanded.has(row.node.id) ? "▾" : "▸"}</span>
+                              📁 {row.node.name}
+                            </button>
+                          {:else}
+                            <button
+                              class="cand"
+                              style:padding-left="{row.depth * 16 + 24}px"
+                              onclick={() => { linkAsset(row.node.id); assetLinkOpen = false; }}
+                            >📎 {row.node.name}</button>
+                          {/if}
+                        </li>
+                      {/each}
+                      {#if assetRows.length === 0}
+                        <li class="link-empty">{t("emptyAssetSearch")}</li>
+                      {/if}
                     {/if}
                   </ul>
                 {/if}
@@ -519,7 +608,7 @@
   .link-add { position: relative; }
   .link-pop {
     position: absolute; top: calc(100% + 2px); left: 0; z-index: 30;
-    width: 220px; padding: 6px;
+    width: min(340px, calc(100vw - 56px)); padding: 6px;
     background: var(--color-background, #fff);
     border: 1px solid var(--color-border, #e4e4e7);
     border-radius: var(--radius-md, 6px);
@@ -531,13 +620,17 @@
     border-radius: 4px; background: none; color: inherit;
     outline: none; font: inherit; font-size: 12px;
   }
-  .link-candidates { list-style: none; margin: 0; padding: 0; max-height: 160px; overflow-y: auto; }
+  .link-candidates { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; }
   .cand {
+    display: flex; align-items: center; gap: 3px;
     border: none; background: none; cursor: pointer; width: 100%;
-    text-align: left; padding: 4px 6px; border-radius: 4px;
+    text-align: left; padding: 5px 6px; border-radius: 4px;
     font: inherit; font-size: 12px; color: inherit;
+    overflow-wrap: anywhere;
   }
   .cand:hover { background: color-mix(in srgb, var(--color-primary, #2563eb) 10%, transparent); }
+  .folder-cand { font-weight: 600; }
+  .tree-caret { width: 12px; flex: none; opacity: 0.55; }
   .link-empty { padding: 6px; font-size: 12px; opacity: 0.55; }
   .label-chip {
     border: 1.5px solid var(--chip, #6b7280);

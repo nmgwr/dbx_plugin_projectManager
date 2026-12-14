@@ -203,6 +203,13 @@ func (p *plugin) Handle(
 		return svc.AiSessionGet(params)
 	case "ai/sessionDelete":
 		return svc.AiSessionDelete(params)
+	case "ai/sessionClear":
+		return svc.AiSessionClear(params)
+	// 文档插图
+	case "doc/imageSave":
+		return svc.DocImageSave(params)
+	case "doc/imageGet":
+		return svc.DocImageGet(params)
 	default:
 		// 宿主观测事件等未知方法：识别信封 {kind:"ai.*", payload} 并转发给工作台 UI（排查经验 #18）
 		var env struct {
@@ -224,7 +231,7 @@ func main() {
 	}
 	metadata := dbxpluginsdk.Metadata{
 		ID:           "com.nmgjiahang.dbx-plugin-pm",
-		Version:      "0.8.0",
+		Version:      "0.8.1",
 		Capabilities: []string{},
 	}
 	server := dbxpluginsdk.NewServer(metadata, &plugin{store: store})

@@ -249,6 +249,14 @@
     if (viewing?.id === id) { viewing = null; view = "history"; }
   }
 
+  async function clearHistory() {
+    if (!confirm(t("aiClearHistoryConfirm"))) return;
+    try { await rpc("ai/sessionClear", { workspaceId: app.activeId }); } catch { /* 忽略 */ }
+    historyList = [];
+    viewing = null;
+    view = "history";
+  }
+
   function fmtTime(iso) {
     const d = new Date(iso);
     if (isNaN(d)) return "";
@@ -376,6 +384,10 @@
             <div class="ai-empty">…</div>
           {:else if historyList.length === 0}
             <div class="ai-empty">{t("aiHistoryEmpty")}</div>
+          {:else}
+            <div class="his-toolbar">
+              <button class="his-clear" onclick={clearHistory}>{t("aiClearHistory")}</button>
+            </div>
           {/if}
           {#each historyList as s (s.id)}
             <div class="his-row">
@@ -402,6 +414,7 @@
         </div>
         <div class="ai-inputbar">
           <button class="ai-send continue" onclick={continueSession}>{t("aiContinue")}</button>
+          <button class="cc-deny" onclick={() => deleteSession(viewing.id)}>{t("delete")}</button>
         </div>
       {:else}
         <div class="ai-list" bind:this={listEl}>
@@ -571,6 +584,7 @@
   .msg.md :global(th), .msg.md :global(td) { border: 1px solid var(--color-border, #d4d4d8); padding: 3px 8px; text-align: left; }
   .msg.md :global(th) { background: rgba(0,0,0,0.04); }
   .msg.md :global(a) { color: var(--color-primary, #2563eb); }
+  .msg.md :global(img) { max-width: 100%; border-radius: 6px; margin: 4px 0; }
   .msg.md :global(hr) { border: none; border-top: 1px solid var(--color-border, #d4d4d8); margin: 8px 0; }
 
   .confirm-card {
@@ -603,6 +617,12 @@
   .his-title { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .his-meta { font-size: 11px; opacity: 0.5; }
   .his-session-title { font-size: 12px; font-weight: 600; opacity: 0.6; padding: 2px 4px; }
+  .his-toolbar { display: flex; justify-content: flex-end; }
+  .his-clear {
+    border: none; background: none; cursor: pointer;
+    font-size: 11px; opacity: 0.5; padding: 2px 6px; border-radius: 6px;
+  }
+  .his-clear:hover { opacity: 1; color: #dc2626; background: color-mix(in srgb, #dc2626 8%, transparent); }
   .ai-send.continue { flex: 1; }
 
   /* 上下文 chip */

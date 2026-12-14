@@ -7,10 +7,11 @@
   import { EditorState } from "@codemirror/state";
   import { history, defaultKeymap, historyKeymap } from "@codemirror/commands";
   import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-  import { livePreview, livePreviewTheme } from "./editor/livePreview.js";
+  import { livePreview, livePreviewTheme, primeImage } from "./editor/livePreview.js";
   import { ALL_TOOLS, runTool } from "./editor/tools.js";
+  import { htmlToMd } from "./editor/html2md.js";
   import { t } from "./i18n.js";
-  import { loadUiState, saveUiState } from "./bridge.js";
+  import { rpc, fileTransfer, loadUiState, saveUiState } from "./bridge.js";
 
   let {
     value = "",
@@ -73,8 +74,13 @@
               "background": "transparent",
               "font-size": "13px",
               "color": "var(--color-foreground, #18181b)",
+              "min-height": "var(--md-min)",
             },
-            ".cm-content": { "padding": "4px 2px", "caret-color": "var(--color-primary, #2563eb)" },
+            ".cm-content": {
+              "padding": "4px 2px",
+              "caret-color": "var(--color-primary, #2563eb)",
+              "min-height": "calc(var(--md-min) - 8px)",
+            },
             ".cm-cursor": { "border-left-color": "var(--color-foreground, #18181b)" },
             "&.cm-focused": { outline: "none" },
             ".cm-line": { "padding": "0 2px" },
@@ -117,6 +123,10 @@
 
   function onTool(id) {
     if (!view) return;
+    if (id === "image") {
+      pickImage();
+      return;
+    }
     if (id === "heading") {
       headingOpen = !headingOpen;
       linkOpen = false;
@@ -140,6 +150,97 @@
   function confirmLink() {
     runTool(view, "link", { text: linkText || t("toolLinkText"), url: linkUrl });
     linkOpen = false;
+  }
+
+  // ---------- 插图：选图/粘贴 → 存 数据目录/files/images/ → 插入 dbx-img 引用 ----------
+  const IMG_CHUNK = 256 * 1024;
+
+  function insertImageRef(name, ref) {
+    const sel = view.state.selection.main;
+    view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: `\n![${name}](${ref})\n` },
+      scrollIntoView: true,
+    });
+    view.focus();
+  }
+
+  // 即粘即显：前端预生成文件名 → 本地 dataUrl 立即渲染并插入引用，落盘是后台动作
+  function genImageName(ext) {
+    const abc = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let id = "";
+    const rand = new Uint8Array(26);
+    crypto.getRandomValues(rand);
+    for (let i = 0; i < 26; i++) id += abc[rand[i] % 32];
+    return id + "." + ext;
+  }
+
+  async function uploadImageBytes(name, bytes, mime) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    const b64 = btoa(bin);
+    const ext = (name.match(/\.([a-zA-Z0-9]+)$/)?.[1] ?? "png").toLowerCase();
+    const fileName = genImageName(ext);
+    const ref = "dbx-img:" + fileName;
+    primeImage(ref, `data:${mime || "image/png"};base64,${b64}`);
+    insertImageRef(name, ref);
+    try {
+      await rpc("doc/imageSave", { name, fileName, dataBase64: b64 });
+    } catch {
+      // 落盘失败：引用已插入，渲染缓存还在本次会话有效；下次打开会显示加载失败。
+      // 不撤回文本，避免用户刚贴的内容凭空消失。
+    }
+  }
+
+  async function pickImage() {
+    const ft = fileTransfer();
+    if (!ft?.pick) return;
+    const { files } = await ft.pick({ multiple: false });
+    const entry = files?.[0];
+    if (!entry) return;
+    const parts = [];
+    let total = 0;
+    for (let offset = 0; ; ) {
+      const chunk = await ft.read(entry.handleId, offset, IMG_CHUNK);
+      const bin = atob(chunk.dataBase64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      parts.push(arr);
+      total += arr.length;
+      offset += chunk.length;
+      if (chunk.eof) break;
+    }
+    await ft.cancel(entry.handleId);
+    const bytes = new Uint8Array(total);
+    let at = 0;
+    for (const p of parts) { bytes.set(p, at); at += p.length; }
+    const ext = (entry.name.match(/\.([a-zA-Z0-9]+)$/)?.[1] ?? "png").toLowerCase();
+    const mime = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", bmp: "image/bmp", svg: "image/svg+xml" }[ext] ?? "image/png";
+    await uploadImageBytes(entry.name, bytes, mime);
+  }
+
+  // 剪贴板粘贴：图片直接入库显示；带 HTML 的富文本转 Markdown 再插入（参考 uTools 的粘贴体验）
+  function onPaste(e) {
+    const cd = e.clipboardData;
+    const items = Array.from(cd?.files ?? []).filter((f) => f.type.startsWith("image/"));
+    if (items.length > 0) {
+      e.preventDefault();
+      for (const f of items) {
+        const name = f.name && f.name !== "image.png" ? f.name : `粘贴图片.${f.type.split("/")[1] || "png"}`;
+        f.arrayBuffer().then((buf) => uploadImageBytes(name, new Uint8Array(buf), f.type)).catch(() => {});
+      }
+      return;
+    }
+    const html = cd?.getData("text/html");
+    if (html && view) {
+      const md = htmlToMd(html);
+      if (md && md !== cd.getData("text/plain")?.trim()) {
+        e.preventDefault();
+        const sel = view.state.selection.main;
+        view.dispatch({ changes: { from: sel.from, to: sel.to, insert: md }, scrollIntoView: true });
+      }
+    }
   }
 
   function onWindowPointerDown(e) {
@@ -208,9 +309,9 @@
         onclick={toggleToolbar}
       >⚙</button>
     </div>
-    <div class="cm-host" bind:this={container}></div>
+    <div class="cm-host" bind:this={container} onpaste={onPaste}></div>
   {:else}
-    <div class="cm-host" bind:this={container}></div>
+    <div class="cm-host" bind:this={container} onpaste={onPaste}></div>
 
     <button
       class="toolbar-toggle"
@@ -240,7 +341,7 @@
     border: none; background: none; border-radius: 0;
   }
   .md-editor.borderless:focus-within { border-color: transparent; }
-  .cm-host { min-height: var(--md-min); }
+  .cm-host { min-height: var(--md-min); cursor: text; }
 
   .toolbar-toggle {
     position: absolute; right: 4px; bottom: 4px; z-index: 5;

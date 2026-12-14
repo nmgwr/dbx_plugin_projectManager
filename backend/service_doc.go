@@ -273,7 +273,7 @@ func (s *Service) renormalizeDocs(scope string) *dbxpluginsdk.PluginError {
 	return nil
 }
 
-// DocDelete 软删除节点及其整棵子树。
+// DocDelete 软删除节点及其整棵子树，并同时清掉磁盘上的正文文件（永久删除）。
 func (s *Service) DocDelete(params json.RawMessage) (any, *dbxpluginsdk.PluginError) {
 	var in struct {
 		ID string `json:"id"`
@@ -311,6 +311,10 @@ func (s *Service) DocDelete(params json.RawMessage) (any, *dbxpluginsdk.PluginEr
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, internalError(err)
+	}
+	// 正文文件随删除一起清盘；失败不影响删除结果（下次全量清理时可再收）
+	for _, id := range ids {
+		os.Remove(s.docPath(id))
 	}
 	return map[string]any{"ok": true}, nil
 }

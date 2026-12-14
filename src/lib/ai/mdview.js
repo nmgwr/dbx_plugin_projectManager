@@ -22,6 +22,10 @@ function renderInline(text) {
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, "<em>$1</em>")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+    .replace(/==([^=]+)==/g, "<mark>$1</mark>")
+    // 图片：只放行 http(s)/data 源，其他引用降级为文本
+    .replace(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+|data:image\/[^)\s]+)\)/g, '<img alt="$1" src="$2">')
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, "🖼 $1")
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
   return out.replace(/\x00(\d+)\x00/g, (_, i) => codes[Number(i)]);
 }

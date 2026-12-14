@@ -1,19 +1,32 @@
 <script>
   // 概览页签（M5）：工作空间健康度速览。
-  import { onMount } from "svelte";
   import { rpc } from "./bridge.js";
   import { app, openTaskBoard, setTab } from "./store.svelte.js";
   import { t, tf } from "./i18n.js";
 
   let stats = $state(null);
   let loading = $state(true);
+  let loadError = $state(false);
+  let requestSeq = 0;
 
-  onMount(async () => {
+  async function loadStats(workspaceId) {
+    const seq = ++requestSeq;
+    stats = null;
+    loadError = false;
+    loading = !!workspaceId;
+    if (!workspaceId) return;
     try {
-      stats = await rpc("stats/workspace", { workspaceId: app.activeId });
+      const result = await rpc("stats/workspace", { workspaceId });
+      if (seq === requestSeq && app.activeId === workspaceId) stats = result;
+    } catch {
+      if (seq === requestSeq) loadError = true;
     } finally {
-      loading = false;
+      if (seq === requestSeq) loading = false;
     }
+  }
+
+  $effect(() => {
+    loadStats(app.activeId);
   });
 
   const doneRate = $derived(
@@ -36,6 +49,11 @@
 <div class="overview">
   {#if loading}
     <div class="center"><div class="spinner"></div></div>
+  {:else if loadError}
+    <div class="center">
+      <span>{t("loadFailed")}</span>
+      <button class="retry" onclick={() => loadStats(app.activeId)}>{t("retry")}</button>
+    </div>
   {:else if stats}
     <div class="cards">
       <div class="card clickable" role="button" tabindex="0" onclick={() => setTab("board")} onkeydown={(e) => e.key === "Enter" && setTab("board")}>
@@ -127,7 +145,12 @@
 
 <style>
   .overview { flex: 1; overflow-y: auto; padding: 14px 18px; }
-  .center { display: flex; align-items: center; justify-content: center; padding: 60px; }
+  .center { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 60px; }
+  .retry {
+    border: 1px solid var(--color-border, #d4d4d8); background: none; color: inherit;
+    border-radius: var(--radius-md, 6px); padding: 4px 12px; cursor: pointer;
+  }
+  .retry:hover { border-color: var(--color-primary, #2563eb); }
   .spinner {
     width: 22px; height: 22px; border-radius: 50%;
     border: 2px solid var(--color-border, #d4d4d8);
