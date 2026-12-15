@@ -204,7 +204,7 @@ func writePointer(defaultDir, customDir string) error {
 	return os.WriteFile(pointerPath(defaultDir), b, 0o600)
 }
 
-// swapStore 关掉旧库、在新目录开库并替换。Handle 持锁调用，安全。
+// swapStore 关掉旧库、在新目录开库并替换。Handle 持写锁调用，等待在途读写结束。
 func (p *plugin) swapStore(dir string) *dbxpluginsdk.PluginError {
 	st, err := OpenStore(dir)
 	if err != nil {

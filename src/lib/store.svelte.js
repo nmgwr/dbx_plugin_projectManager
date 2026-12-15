@@ -10,6 +10,7 @@ export const app = $state({
   loading: true,         // 首次加载工作空间列表
   boardLoading: false,
   error: null,           // 可重试的加载错误
+  toast: null,           // { message, kind: "success"|"error" }
   // 任务详情抽屉（M2）
   drawer: null,          // { task, subtasks, comments, labels, taskLabelIds } | null
   drawerLoading: false,
@@ -19,13 +20,28 @@ export const app = $state({
   activeDocId: null,
   activeDoc: null,       // { doc, content }
   docLoading: false,
+  docError: null,
   // 资料（M4）
   assetFolders: [],
   assetFiles: [],
   activeAssetFolderId: null,
-  uploads: [],           // { id, name, received, status: "uploading"|"done"|"error" }
-  assetPreview: null,    // { kind:"image"|"text", name, dataUrl?|content? }
+  uploads: [],           // { id, name, size, received, status: "uploading"|"done"|"error"|"cancelled" }
+  downloads: [],         // { id, name, size, received, status }
+  assetPreview: null,    // { kind:"loading"|"image"|"text"|"media", ... }
 });
+
+let toastTimer = null;
+
+export function dismissToast() {
+  clearTimeout(toastTimer);
+  app.toast = null;
+}
+
+export function showToast(message, kind = "success") {
+  clearTimeout(toastTimer);
+  app.toast = { message: String(message), kind };
+  toastTimer = setTimeout(dismissToast, kind === "error" ? 7000 : 3000);
+}
 
 export function activeWorkspace() {
   return app.workspaces.find((w) => w.id === app.activeId) ?? null;
@@ -68,8 +84,8 @@ function persistUiState() {
 export function setTab(tab) {
   app.tab = tab;
   // 抽屉/文件预览只在各自页签里渲染；离开就关掉，避免切回时"凭空弹出"（排查经验）
-  if (tab !== "board") app.drawer = null;
-  if (tab !== "assets") app.assetPreview = null;
+  if (tab !== "board") closeTask();
+  if (tab !== "assets") closeAssetPreview();
   persistUiState();
 }
 
@@ -82,10 +98,18 @@ export function openTaskBoard(id) {
 export async function selectWorkspace(id) {
   if (app.activeId === id) return;
   app.activeId = id;
+  docRequestSeq++;
   app.activeDocId = null;
   app.activeDoc = null;
-  app.drawer = null;           // 清空上一个空间的任务抽屉/文件预览，避免残留误开
-  app.assetPreview = null;
+  app.docLoading = false;
+  app.docError = null;
+  closeTask();
+  closeAssetPreview();
+  app.columns = [];
+  app.tasks = [];
+  app.docTree = [];
+  app.assetFolders = [];
+  app.assetFiles = [];
   app.activeAssetFolderId = null;
   app.tab = "overview";   // 点了工作空间默认看到概览页
   persistUiState();
@@ -287,21 +311,25 @@ export async function moveTask(id, columnId, beforeId) {
 
 // ---------- 任务详情抽屉（M2） ----------
 
+let taskRequestSeq = 0;
+
 export async function openTask(id) {
+  const seq = ++taskRequestSeq;
   app.drawerLoading = true;
   // 先清空再加载：绝不显示上一个任务的残留数据
   app.drawer = null;
   try {
     const detail = await rpc("task/detail", { id });
-    // 期间用户可能又点了别的卡片，只有匹配才落地
-    if (detail?.task?.id === id) app.drawer = detail;
+    if (seq === taskRequestSeq && detail?.task?.id === id) app.drawer = detail;
   } finally {
-    app.drawerLoading = false;
+    if (seq === taskRequestSeq) app.drawerLoading = false;
   }
 }
 
 export function closeTask() {
+  taskRequestSeq++;
   app.drawer = null;
+  app.drawerLoading = false;
 }
 
 // 抽屉内变更后同步看板卡片上的聚合徽标。
@@ -309,9 +337,29 @@ async function syncBoardBadges() {
   await reloadBoardQuietly();
 }
 
-export async function saveTaskFields(fields) {
+export async function saveTaskFields(fields, taskId = null) {
   const d = app.drawer;
-  if (!d) return;
+  if (!d || (taskId && d.task.id !== taskId)) {
+    const card = app.tasks.find((t) => t.id === taskId);
+    if (!card) return;
+    const prev = { ...card };
+    Object.assign(card, fields);
+    try {
+      await rpc("task/update", {
+        id: card.id,
+        title: card.title,
+        descriptionMd: card.descriptionMd,
+        priority: card.priority,
+        startDate: card.startDate ?? null,
+        dueDate: card.dueDate ?? null,
+        assignee: card.assignee,
+      });
+    } catch (e) {
+      Object.assign(card, prev);
+      throw e;
+    }
+    return;
+  }
   const prev = { ...d.task };
   Object.assign(d.task, fields);
   try {
@@ -433,15 +481,33 @@ export async function toggleTaskLabel(labelId) {
 
 // ---------- 文档（M3） ----------
 
+const docCache = new Map();
+let docRequestSeq = 0;
+
 export async function openDoc(id) {
-  app.docLoading = true;
+  const seq = ++docRequestSeq;
+  app.activeDocId = id;
+  app.activeDoc = docCache.get(id) ?? null;
+  app.docError = null;
+  app.docLoading = !app.activeDoc;
+  persistUiState();
+  if (app.activeDoc) return;
   try {
-    app.activeDoc = await rpc("doc/get", { id });
-    app.activeDocId = id;
-    persistUiState();
+    const result = await rpc("doc/get", { id });
+    if (result?.doc?.id !== id) return;
+    docCache.set(id, result);
+    if (seq === docRequestSeq && app.activeDocId === id) app.activeDoc = result;
+  } catch (e) {
+    if (seq === docRequestSeq && app.activeDocId === id) app.docError = String(e?.message ?? e);
   } finally {
-    app.docLoading = false;
+    if (seq === docRequestSeq) app.docLoading = false;
   }
+}
+
+export function updateDocDraft(id, content) {
+  const cached = docCache.get(id);
+  if (cached) docCache.set(id, { ...cached, content });
+  if (app.activeDoc?.doc.id === id) app.activeDoc.content = content;
 }
 
 export function openDocInTab(id) {
@@ -471,6 +537,7 @@ export async function renameDoc(id, title) {
 }
 
 export async function saveDocContent(id, content) {
+  updateDocDraft(id, content);
   await rpc("doc/update", { id, content });
   const node = app.docTree.find((d) => d.id === id);
   if (node) node.updatedAt = new Date().toISOString();
@@ -641,8 +708,10 @@ export async function moveAssetNode(kind, id, parentId, beforeId) {
 
 const CHUNK = 256 * 1024;
 
-function trackUpload(id, name) {
-  app.uploads = [...app.uploads, { id, name, received: 0, status: "uploading" }];
+const uploadCancellations = new Set();
+
+function trackUpload(id, name, size = 0) {
+  app.uploads = [...app.uploads, { id, name, size, received: 0, status: "uploading" }];
 }
 function updateUpload(id, patch) {
   const u = app.uploads.find((x) => x.id === id);
@@ -652,6 +721,13 @@ function removeUpload(id, delay = 2000) {
   setTimeout(() => {
     app.uploads = app.uploads.filter((x) => x.id !== id);
   }, delay);
+}
+
+export async function cancelUpload(id) {
+  uploadCancellations.add(id);
+  updateUpload(id, { status: "cancelled" });
+  try { await rpc("asset/uploadCancel", { uploadId: id }); } catch { /* 上传循环还会清理 */ }
+  removeUpload(id, 1000);
 }
 
 // entries: { name, relativePath?, contentType, readChunk(offset) } 来自 pick 或 onDrop
@@ -675,11 +751,13 @@ export async function uploadEntries(entries, targetFolderId) {
     const { uploadId } = await rpc("asset/uploadBegin", {
       workspaceId: app.activeId, folderId, name: entry.name, mime: entry.contentType || "",
     });
-    trackUpload(uploadId, entry.name);
+    trackUpload(uploadId, entry.name, entry.size ?? 0);
     try {
       let offset = 0;
       for (;;) {
+        if (uploadCancellations.has(uploadId)) throw new Error("upload cancelled");
         const chunk = await ft.read(entry.handleId, offset, CHUNK);
+        if (uploadCancellations.has(uploadId)) throw new Error("upload cancelled");
         await rpc("asset/uploadChunk", { uploadId, dataBase64: chunk.dataBase64 });
         offset += chunk.length;
         updateUpload(uploadId, { received: offset });
@@ -693,10 +771,11 @@ export async function uploadEntries(entries, targetFolderId) {
       updateUpload(uploadId, { status: "done" });
       removeUpload(uploadId);
     } catch (e) {
-      updateUpload(uploadId, { status: "error" });
+      const cancelled = uploadCancellations.delete(uploadId);
+      updateUpload(uploadId, { status: cancelled ? "cancelled" : "error" });
       try { await rpc("asset/uploadCancel", { uploadId }); } catch { /* 忽略 */ }
-      removeUpload(uploadId, 4000);
-      throw e;
+      removeUpload(uploadId, cancelled ? 1000 : 4000);
+      if (!cancelled) throw e;
     }
   }
 }
@@ -708,33 +787,59 @@ export async function pickAndUpload(targetFolderId) {
   await uploadEntries(files, targetFolderId);
 }
 
+function updateDownload(id, patch) {
+  const item = app.downloads.find((x) => x.id === id);
+  if (item) Object.assign(item, patch);
+}
+function removeDownload(id, delay = 2000) {
+  setTimeout(() => {
+    app.downloads = app.downloads.filter((x) => x.id !== id);
+  }, delay);
+}
+
 export async function downloadAsset(asset) {
   const ft = (await import("./bridge.js")).fileTransfer();
   if (!ft?.beginSave) return;
   const target = await ft.beginSave({ name: asset.name, size: asset.size, contentType: asset.mime });
   if (!target) return;
+  app.downloads = [...app.downloads, { id: asset.id, name: asset.name, size: asset.size, received: 0, status: "downloading" }];
   try {
     let offset = 0;
     for (;;) {
       const chunk = await rpc("asset/downloadChunk", { id: asset.id, offset, length: CHUNK });
       await ft.write(target.handleId, offset, chunk.dataBase64);
       offset += chunk.length;
+      updateDownload(asset.id, { received: offset });
       if (chunk.eof) break;
     }
     await ft.finish(target.handleId);
+    updateDownload(asset.id, { status: "done" });
+    removeDownload(asset.id);
   } catch (e) {
+    updateDownload(asset.id, { status: "error" });
+    removeDownload(asset.id, 4000);
     try { await ft.cancel(target.handleId); } catch { /* 忽略 */ }
     throw e;
   }
 }
 
+let previewRequestSeq = 0;
+
 export async function previewAsset(asset) {
-  const preview = await rpc("asset/preview", { id: asset.id });
-  // 后端已按磁盘刷新 size/updatedAt（外部修改过的文件也能对上），同步到列表
-  const row = app.assetFiles.find((f) => f.id === asset.id);
-  if (row && preview.size != null) Object.assign(row, { size: preview.size, updatedAt: preview.updatedAt });
-  app.assetPreview = { id: asset.id, ...preview };
-  return app.assetPreview;
+  const seq = ++previewRequestSeq;
+  app.assetPreview = { id: asset.id, name: asset.name, kind: "loading" };
+  try {
+    const preview = await rpc("asset/preview", { id: asset.id });
+    if (seq !== previewRequestSeq) return null;
+    // 后端已按磁盘刷新 size/updatedAt（外部修改过的文件也能对上），同步到列表
+    const row = app.assetFiles.find((f) => f.id === asset.id);
+    if (row && preview.size != null) Object.assign(row, { size: preview.size, updatedAt: preview.updatedAt });
+    app.assetPreview = { id: asset.id, name: asset.name, ...preview };
+    return app.assetPreview;
+  } catch (e) {
+    if (seq === previewRequestSeq) app.assetPreview = null;
+    throw e;
+  }
 }
 
 // 视频/音频：分块读完整文件组装 Blob URL 原生播放。
@@ -748,14 +853,18 @@ export async function assetMediaUrl(asset) {
   let mime = asset.mime;
   for (;;) {
     const chunk = await rpc("asset/downloadChunk", { id: asset.id, offset, length: CHUNK });
-    parts.push(chunk.dataBase64);
+    const bin = atob(chunk.dataBase64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    parts.push(bytes);
     offset += chunk.length;
     if (chunk.eof) break;
   }
-  const bin = atob(parts.join(""));
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const url = URL.createObjectURL(new Blob([bytes], { type: mime || "application/octet-stream" }));
+  const url = URL.createObjectURL(new Blob(parts, { type: mime || "application/octet-stream" }));
+  if (app.assetPreview?.id !== asset.id) {
+    URL.revokeObjectURL(url);
+    return url;
+  }
   mediaUrlCache.set(asset.id, url);
   return url;
 }
@@ -787,6 +896,7 @@ export async function pickDirectory() {
 }
 
 export function closeAssetPreview() {
+  previewRequestSeq++;
   app.assetPreview = null;
   revokeMediaUrls();   // 媒体预览的 Blob URL 顺手释放
 }

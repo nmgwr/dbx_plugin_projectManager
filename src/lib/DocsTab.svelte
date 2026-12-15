@@ -1,12 +1,19 @@
 <script>
   // 文档管理页签：左侧树（可折叠、拖拽整理）+ 右侧 MdEditor（全量工具）。
   import { onMount } from "svelte";
-  import { app, openDoc, createDocNode, renameDoc, deleteDocNode, saveDocContent, moveDocNode } from "./store.svelte.js";
+  import { app, openDoc, createDocNode, renameDoc, deleteDocNode, saveDocContent, updateDocDraft, moveDocNode } from "./store.svelte.js";
   import { t, tf } from "./i18n.js";
-  import { loadUiState, saveUiState, fileTransfer } from "./bridge.js";
+  import { loadUiState, saveUiState } from "./bridge.js";
+  import { exportMarkdown, exportPdf } from "./docExport.js";
   import MdEditor from "./MdEditor.svelte";
   import ContextMenu from "./ContextMenu.svelte";
   import { ALL_TOOLS } from "./editor/tools.js";
+  import Icon from "./Icon.svelte";
+  import IconButton from "./IconButton.svelte";
+  import Button from "./Button.svelte";
+  import Loading from "./Loading.svelte";
+  import Modal from "./Modal.svelte";
+  import { showToast } from "./store.svelte.js";
 
   const ALL_TOOL_IDS = ALL_TOOLS.map((tool) => tool.id);
 
@@ -16,8 +23,9 @@
   let renamingId = $state(null);
   let renameValue = $state("");
   let confirmingId = $state(null);
-  let saveTimer = null;
+  const saveTimers = new Map();
   let dirty = $state(false);
+  let saveStatus = $state("saved");
 
   // 拖拽整理：拖排序（before/after）、拖入文件夹（into）、拖回根目录（root）
   let dragDoc = $state(null);  // { id, title, x, y, started }
@@ -51,6 +59,7 @@
     collapsed = (await loadUiState("docs.treeCollapsed")) === true;
     const w = await loadUiState("docs.treeWidth");
     if (typeof w === "number" && w >= 160 && w <= 480) treeWidth = w;
+    if (window.matchMedia("(max-width: 700px)").matches) collapsed = true;
   });
 
   function toggleCollapse() {
@@ -148,37 +157,76 @@
 
   // 当前编辑内容（字数统计用；编辑器内变化即时反映）
   let curContent = $state("");
+  let renderedDocId = null;
   $effect(() => {
-    curContent = app.activeDoc?.content ?? "";
+    const id = app.activeDocId;
+    if (id !== renderedDocId) {
+      renderedDocId = id;
+      dirty = false;
+      saveStatus = "saved";
+    }
+    curContent = app.activeDoc?.doc.id === id ? app.activeDoc.content : "";
   });
   const wordCount = $derived(curContent.replace(/\s/g, "").length);
 
-  function onContentChange(v) {
-    curContent = v;
-    dirty = true;
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
-      if (app.activeDoc) await saveDocContent(app.activeDoc.doc.id, v);
-      dirty = false;
+  function onContentChange(id, v) {
+    if (!id) return;
+    if (app.activeDocId === id) {
+      curContent = v;
+      dirty = true;
+      saveStatus = "dirty";
+    }
+    updateDocDraft(id, v);
+    clearTimeout(saveTimers.get(id));
+    const timer = setTimeout(async () => {
+      if (app.activeDocId === id) saveStatus = "saving";
+      try {
+        await saveDocContent(id, v);
+        if (app.activeDocId === id) {
+          dirty = false;
+          saveStatus = "saved";
+        }
+      } catch {
+        if (app.activeDocId === id) saveStatus = "error";
+        showToast(t("saveFailed"), "error");
+      } finally {
+        if (saveTimers.get(id) === timer) saveTimers.delete(id);
+      }
     }, 800);
+    saveTimers.set(id, timer);
   }
 
-  // 导出当前文档为 .md（系统保存对话框）
-  async function exportDoc() {
-    const ft = fileTransfer();
-    if (!ft?.beginSave || !app.activeDoc) return;
-    const name = (app.activeDoc.doc.title || t("untitledDoc")) + ".md";
-    const bytes = new TextEncoder().encode(curContent);
-    const target = await ft.beginSave({ name, size: bytes.length, contentType: "text/markdown" });
-    if (!target) return;
+  let exportOpen = $state(false);
+  let exportBusy = $state("");
+  let exportError = $state("");
+  let exportNotice = $state("");
+  let noticeTimer = null;
+
+  function openExport() {
+    exportError = "";
+    exportOpen = true;
+  }
+
+  function closeExport() {
+    if (!exportBusy) exportOpen = false;
+  }
+
+  async function runExport(kind) {
+    if (!app.activeDoc || exportBusy) return;
+    exportBusy = kind;
+    exportError = "";
     try {
-      let bin = "";
-      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-      await ft.write(target.handleId, 0, btoa(bin));
-      await ft.finish(target.handleId);
+      const title = app.activeDoc.doc.title || t("untitledDoc");
+      const result = kind === "pdf" ? await exportPdf(title, curContent) : await exportMarkdown(title, curContent);
+      if (result.cancelled) return;
+      exportOpen = false;
+      exportNotice = kind === "pdf" ? t("exportPdfDone") : result.imageCount > 0 ? tf("exportMarkdownFolderDone", { n: result.imageCount }) : t("exportMarkdownDone");
+      clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => (exportNotice = ""), 4000);
     } catch (e) {
-      try { await ft.cancel(target.handleId); } catch { /* 忽略 */ }
-      throw e;
+      exportError = `${t("exportFailed")}：${String(e?.message ?? e)}`;
+    } finally {
+      exportBusy = "";
     }
   }
 
@@ -289,19 +337,21 @@
   }
 </script>
 
+<svelte:window onkeydown={(e) => e.key === "Escape" && exportOpen && closeExport()} />
+
 <div class="docs-layout">
   {#if collapsed}
-    <button class="tree-expand" title={t("expandTree")} onclick={toggleCollapse}>⇥</button>
+    <button class="tree-expand" title={t("expandTree")} onclick={toggleCollapse}><Icon name="panel-open" /></button>
   {:else}
     <aside class="doc-tree" style:width="{treeWidth}px">
       <div class="tree-head">
-        <span class="tree-title">{t("tabDocs")}</span>
+        <span class="tree-title"><Icon name="doc" size={14} />{t("tabDocs")}</span>
         <span class="tree-actions">
-          <button class="icon-btn" title={t("newDoc")} onclick={() => create(null, false)}>＋{t("docIcon")}</button>
-          <button class="icon-btn" title={t("newFolder")} onclick={() => create(null, true)}>＋{t("folderIcon")}</button>
-          <button class="icon-btn" title={t("expandAll")} onclick={expandAll}>⇊</button>
-          <button class="icon-btn" title={t("collapseAll")} onclick={collapseAll}>⇈</button>
-          <button class="icon-btn collapse" title={t("collapseTree")} onclick={toggleCollapse}>⇤</button>
+          <IconButton icon="plus" label={t("newDoc")} onclick={() => create(null, false)} />
+          <IconButton icon="folder" label={t("newFolder")} onclick={() => create(null, true)} />
+          <IconButton icon="expand" label={t("expandAll")} onclick={expandAll} />
+          <IconButton icon="collapse" label={t("collapseAll")} onclick={collapseAll} />
+          <IconButton icon="panel-close" label={t("collapseTree")} onclick={toggleCollapse} />
         </span>
       </div>
 
@@ -344,15 +394,11 @@
                 oncontextmenu={(e) => openMenu(e, node)}
                 onkeydown={(e) => e.key === "Enter" && (node.isFolder ? toggleFolder(node.id) : openDoc(node.id))}
               >
-                <span class="icon">{node.isFolder ? (isExpanded(node.id) ? "▾" : "▸") : t("docIconGlyph")}</span>
+                <span class="icon"><Icon name={node.isFolder ? (isExpanded(node.id) ? "chevron-down" : "chevron-right") : "doc"} size={13} /></span>
+                {#if node.isFolder}<Icon name="folder" size={14} />{/if}
                 <span class="name">{node.title}</span>
                 <span class="row-actions">
-                  {#if node.isFolder}
-                    <button class="icon-btn" title={t("newDoc")} onclick={(e) => { e.stopPropagation(); create(node.id, false); }}>＋{t("docIcon")}</button>
-                    <button class="icon-btn" title={t("newFolder")} onclick={(e) => { e.stopPropagation(); create(node.id, true); }}>＋{t("folderIcon")}</button>
-                  {/if}
-                  <button class="icon-btn" title={t("rename")} onclick={(e) => { e.stopPropagation(); startRename(node); }}>✎</button>
-                  <button class="icon-btn danger" title={t("delete")} onclick={(e) => { e.stopPropagation(); confirmingId = node.id; }}>×</button>
+                  <IconButton icon="more" label={t("moreActions")} onclick={(e) => { e.stopPropagation(); openMenu(e, node); }} />
                 </span>
               </div>
               {#if docDrop?.mode === "after" && docDrop.id === node.id}
@@ -362,8 +408,8 @@
                 <div class="confirm" style:margin-left="{depth * 14 + 6}px">
                   <span class="confirm-text">{tf(node.isFolder ? "deleteFolderConfirm" : "deleteDocConfirm", { name: node.title })}</span>
                   <div class="confirm-btns">
-                    <button class="btn-danger" onclick={() => { deleteDocNode(node.id); confirmingId = null; }}>{t("delete")}</button>
-                    <button class="btn-ghost" onclick={() => (confirmingId = null)}>{t("cancel")}</button>
+                    <Button variant="danger" icon="trash" onclick={() => { deleteDocNode(node.id); confirmingId = null; }}>{t("delete")}</Button>
+                    <Button onclick={() => (confirmingId = null)}>{t("cancel")}</Button>
                   </div>
                 </div>
               {/if}
@@ -376,7 +422,14 @@
   {/if}
 
   <main class="doc-main">
-    {#if app.activeDoc && !app.activeDoc.doc.isFolder}
+    {#if app.docLoading}
+      <div class="doc-empty"><Loading /></div>
+    {:else if app.docError}
+      <div class="doc-empty">
+        <div class="empty-title">{t("loadFailed")}</div>
+        <Button variant="primary" onclick={() => openDoc(app.activeDocId)}>{t("retry")}</Button>
+      </div>
+    {:else if app.activeDoc && !app.activeDoc.doc.isFolder}
       <div class="doc-head">
         <input
           class="doc-title"
@@ -384,12 +437,15 @@
           onchange={(e) => e.currentTarget.value.trim() && renameDoc(app.activeDoc.doc.id, e.currentTarget.value.trim())}
         />
         <span class="doc-meta">
-          {#if dirty}<span class="dot-dirty" title={t("unsaved")}>●</span>{/if}
+          {#if saveStatus === "saving"}<Loading inline delay={0} text={t("saving")} />{/if}
+          {#if saveStatus === "error"}<span class="save-error">{t("saveFailed")}</span>{/if}
+          {#if dirty && saveStatus !== "saving"}<span class="dot-dirty" title={t("unsaved")}>●</span>{/if}
           {tf("wordCount", { n: wordCount })} · {t("editedAt")} {relTime(app.activeDoc.doc.updatedAt)}
-          <button class="doc-export" title={t("exportDocHint")} onclick={exportDoc}>{t("exportDoc")}</button>
+          <Button icon="download" onclick={openExport}>{t("exportDoc")}</Button>
         </span>
       </div>
       {#key app.activeDoc.doc.id}
+        {@const editorDocId = app.activeDoc.doc.id}
         <MdEditor
           value={app.activeDoc.content}
           placeholder={t("docPlaceholder")}
@@ -398,25 +454,49 @@
           minHeight={400}
           borderless={true}
           toolbarPosition="top"
-          onchange={onContentChange}
+          onchange={(v) => onContentChange(editorDocId, v)}
         />
       {/key}
     {:else}
       <div class="doc-empty">
+        <div class="empty-icon"><Icon name="doc" size={38} /></div>
         <div class="empty-title">{t("emptyDocTitle")}</div>
         <div class="empty-hint">{t("emptyDocHint")}</div>
-        <button class="btn-primary" onclick={() => create(null, false)}>{t("newDoc")}</button>
+        <Button variant="primary" icon="plus" onclick={() => create(null, false)}>{t("newDoc")}</Button>
       </div>
     {/if}
   </main>
 
   {#if dragDoc?.started}
-    <div class="doc-ghost" style:left="{dragDoc.x + 8}px" style:top="{dragDoc.y + 6}px">📄 {dragDoc.title}</div>
+    <div class="doc-ghost" style:left="{dragDoc.x + 8}px" style:top="{dragDoc.y + 6}px"><Icon name="doc" size={13} />{dragDoc.title}</div>
   {/if}
   {#if menu}
     <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
   {/if}
 </div>
+
+{#if exportOpen}
+  <Modal title={t("exportDoc")} description={t("exportChoose")} onclose={closeExport}>
+      <div class="export-options">
+        <button class="export-option" disabled={!!exportBusy} onclick={() => runExport("markdown")}>
+          <span class="export-format">MD</span>
+          <span class="export-copy">
+            <strong>{t("exportMarkdown")}</strong>
+            <small>{#if exportBusy === "markdown"}<Loading inline delay={0} />{:else}{t("exportMarkdownDesc")}{/if}</small>
+          </span>
+        </button>
+        <button class="export-option" disabled={!!exportBusy} onclick={() => runExport("pdf")}>
+          <span class="export-format pdf">PDF</span>
+          <span class="export-copy">
+            <strong>{t("exportPdf")}</strong>
+            <small>{#if exportBusy === "pdf"}<Loading inline delay={0} />{:else}{t("exportPdfDesc")}{/if}</small>
+          </span>
+        </button>
+      </div>
+      {#if exportError}<div class="export-error">{exportError}</div>{/if}
+  </Modal>
+{/if}
+{#if exportNotice}<div class="export-toast">{exportNotice}</div>{/if}
 
 <style>
   .docs-layout { flex: 1; display: flex; min-height: 0; }
@@ -451,9 +531,8 @@
     display: flex; align-items: center; justify-content: space-between;
     padding: 10px 10px 6px;
   }
-  .tree-title { font-weight: 600; opacity: 0.7; font-size: 12px; }
+  .tree-title { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; opacity: 0.7; font-size: 12px; }
   .tree-actions { display: inline-flex; gap: 2px; }
-  .icon-btn.collapse { opacity: 0.4; }
   .tree-empty { padding: 16px 12px; opacity: 0.55; font-size: 12px; }
   .tree { list-style: none; margin: 0; padding: 4px; }
   .row-li { position: relative; }
@@ -472,7 +551,7 @@
   .icon { width: 14px; flex: none; opacity: 0.6; font-size: 11px; }
   .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row-actions { display: none; gap: 1px; }
-  .row:hover .row-actions { display: inline-flex; }
+  .row:hover .row-actions, .row:focus-within .row-actions, .row.active .row-actions { display: inline-flex; }
 
   .drop-line {
     position: absolute; left: 6px; right: 6px; height: 2px;
@@ -490,13 +569,6 @@
     opacity: 0.92; transform: rotate(1.5deg);
   }
 
-  .icon-btn {
-    border: none; background: none; cursor: pointer;
-    opacity: 0.5; padding: 1px 4px; border-radius: 4px; line-height: 1;
-    font-size: 11px;
-  }
-  .icon-btn:hover { opacity: 1; background: var(--color-border, #e4e4e7); }
-  .icon-btn.danger:hover { color: #dc2626; }
 
   .rename-input {
     width: calc(100% - 12px); margin: 2px 0; padding: 4px 6px;
@@ -515,17 +587,13 @@
   }
   .confirm-text { display: block; margin-bottom: 8px; opacity: 0.85; }
   .confirm-btns { display: flex; gap: 6px; }
-  .btn-danger {
-    border: none; cursor: pointer; font: inherit; font-size: 12px;
-    background: #dc2626; color: #fff; padding: 4px 10px; border-radius: 5px;
-  }
-  .btn-ghost {
-    border: 1px solid var(--color-border, #d4d4d8); cursor: pointer;
-    font: inherit; font-size: 12px; background: none; padding: 4px 10px; border-radius: 5px;
-  }
 
-  .doc-main { flex: 1; min-width: 0; overflow-y: auto; padding: 12px 16px; }
-  .doc-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .doc-main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; padding: 12px 16px; }
+  .doc-main :global(.md-editor) { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .doc-main :global(.md-toolbar.top) { flex: none; }
+  .doc-main :global(.cm-host) { flex: 1; min-height: 0; overflow-y: auto; }
+  .doc-main :global(.cm-editor) { height: 100%; }
+  .doc-head { flex: none; display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
   .doc-title {
     flex: 1; border: none; background: none; outline: none;
     font: inherit; font-size: 17px; font-weight: 700; color: inherit;
@@ -533,23 +601,43 @@
   }
   .doc-title:focus { background: color-mix(in srgb, var(--color-primary, #2563eb) 8%, transparent); }
   .doc-meta { font-size: 11px; opacity: 0.5; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
-  .doc-export {
-    border: 1px solid var(--color-border, #d4d4d8); background: none; cursor: pointer;
-    font-size: 11px; padding: 1px 8px; border-radius: 8px; opacity: 0.8; color: inherit;
-  }
-  .doc-export:hover { border-color: var(--color-primary, #2563eb); opacity: 1; }
+  .save-error { color: #dc2626; opacity: 1; }
   .dot-dirty { color: #d97706; margin-right: 4px; }
 
   .doc-empty {
     height: 100%; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 8px;
   }
-  .empty-title { font-weight: 600; }
-  .empty-hint { opacity: 0.55; font-size: 12px; margin-bottom: 8px; }
-  .btn-primary {
-    border: none; cursor: pointer; font: inherit;
-    background: var(--color-primary, #2563eb);
-    color: var(--color-primary-foreground, #fff);
-    padding: 6px 14px; border-radius: var(--radius-md, 6px);
+  .empty-icon { color: var(--color-primary, #2563eb); opacity: 0.4; margin-bottom: 4px; }
+  .empty-title { font-weight: 600; text-align: center; }
+  .empty-hint { max-width: 300px; text-align: center; overflow-wrap: anywhere; opacity: 0.55; font-size: 12px; margin-bottom: 8px; }
+
+  .export-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .export-option {
+    display: flex; align-items: center; gap: 10px; min-width: 0; text-align: left;
+    padding: 14px 12px; cursor: pointer; color: inherit;
+    border: 1px solid var(--color-border, #e4e4e7);
+    border-radius: var(--radius-md, 8px); background: var(--color-card, #fff);
+  }
+  .export-option:hover:not(:disabled) { border-color: var(--color-primary, #2563eb); background: color-mix(in srgb, var(--color-primary, #2563eb) 6%, transparent); }
+  .export-option:disabled { cursor: wait; opacity: 0.6; }
+  .export-format { font-size: 13px; font-weight: 700; color: #2563eb; }
+  .export-format.pdf { color: #dc2626; }
+  .export-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .export-copy strong { font-size: 13px; }
+  .export-copy small { font-size: 10px; line-height: 1.45; opacity: 0.55; }
+  .export-error { margin-top: 12px; color: #dc2626; font-size: 12px; overflow-wrap: anywhere; }
+  .export-toast {
+    position: fixed; z-index: 1200; left: 50%; bottom: 28px; transform: translateX(-50%);
+    max-width: calc(100vw - 40px); padding: 8px 14px; font-size: 12px;
+    color: var(--color-primary-foreground, #fff); background: var(--color-primary, #2563eb);
+    border-radius: 20px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  }
+  @media (max-width: 700px) {
+    .docs-layout { position: relative; }
+    .doc-head { flex-direction: column; align-items: stretch; }
+    .doc-meta { white-space: normal; flex-wrap: wrap; }
+    .doc-tree { position: absolute; inset: 0 auto 0 0; z-index: 25; width: min(240px, 80%) !important; box-shadow: 8px 0 24px rgba(0, 0, 0, 0.12); }
+    .tree-resizer { display: none; }
   }
 </style>

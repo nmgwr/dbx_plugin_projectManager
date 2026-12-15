@@ -5,11 +5,15 @@
   import {
     app, setActiveAssetFolder, createAssetFolder, renameAssetNode, deleteAssetNode,
     moveAssetNode, pickAndUpload, uploadEntries, downloadAsset, previewAsset, closeAssetPreview,
-    openAssetInSystem, assetMediaUrl,
+    openAssetInSystem, assetMediaUrl, cancelUpload,
   } from "./store.svelte.js";
   import { fileTransfer, loadUiState, saveUiState } from "./bridge.js";
   import { t, tf } from "./i18n.js";
   import ContextMenu from "./ContextMenu.svelte";
+  import Icon from "./Icon.svelte";
+  import IconButton from "./IconButton.svelte";
+  import Button from "./Button.svelte";
+  import Loading from "./Loading.svelte";
 
   let collapsed = $state(false);
   let treeWidth = $state(220);
@@ -57,6 +61,7 @@
     collapsed = (await loadUiState("assets.treeCollapsed")) === true;
     const w = await loadUiState("assets.treeWidth");
     if (typeof w === "number" && w >= 160 && w <= 480) treeWidth = w;
+    if (window.matchMedia("(max-width: 700px)").matches) collapsed = true;
     let offDrop, offDrag;
     if (ft?.onDrop) {
       offDrop = ft.onDrop((files) => uploadEntries(files, app.activeAssetFolderId));
@@ -137,6 +142,13 @@
     return (n / 1024 / 1024).toFixed(1) + " MB";
   }
 
+  function transferLabel(item, kind = "upload") {
+    if (item.status === "error") return t(kind === "download" ? "downloadFailed" : "uploadFailed");
+    if (item.status === "done") return t("done");
+    if (item.status === "cancelled") return t("cancelled");
+    return item.size > 0 ? `${Math.min(100, Math.round(item.received / item.size * 100))}%` : fmtSize(item.received);
+  }
+
   // 文件行的"更新时间"：今天只显时刻，其余显日期，紧凑不抢戏。
   function fmtUpdated(iso) {
     if (!iso) return "";
@@ -150,12 +162,9 @@
   }
 
   function mimeIcon(mime) {
-    if (mime.startsWith("image/")) return "🖼";
-    if (mime.startsWith("video/")) return "🎬";
-    if (mime.startsWith("audio/")) return "🎵";
-    if (mime === "application/pdf") return "📕";
-    if (mime.startsWith("text/") || mime.includes("json")) return "📄";
-    return "📦";
+    if (mime.startsWith("image/")) return "image";
+    if (mime === "application/pdf" || mime.startsWith("text/") || mime.includes("json")) return "doc";
+    return "file";
   }
 
   function isDescendant(targetId, draggedId) {
@@ -306,16 +315,18 @@
 
   let mediaUrl = $state(null);
   let mediaLoading = $state(false);
+  let mediaSeq = 0;
 
   $effect(() => {
     const p = app.assetPreview;
+    const seq = ++mediaSeq;
     if (p?.kind === "media") {
       mediaLoading = true;
       mediaUrl = null;
       assetMediaUrl({ id: p.id, mime: p.mime })
-        .then((url) => (mediaUrl = url))
-        .catch(() => (mediaUrl = null))
-        .finally(() => (mediaLoading = false));
+        .then((url) => { if (seq === mediaSeq) mediaUrl = url; })
+        .catch(() => { if (seq === mediaSeq) mediaUrl = null; })
+        .finally(() => { if (seq === mediaSeq) mediaLoading = false; });
     } else {
       mediaUrl = null;
       mediaLoading = false;
@@ -327,18 +338,20 @@
   }
 </script>
 
+<svelte:window onkeydown={(e) => e.key === "Escape" && app.assetPreview && closeAssetPreview()} />
+
 <div class="assets-layout">
   {#if collapsed}
-    <button class="tree-expand" title={t("expandTree")} onclick={toggleCollapse}>⇥</button>
+    <button class="tree-expand" title={t("expandTree")} onclick={toggleCollapse}><Icon name="panel-open" /></button>
   {:else}
     <aside class="doc-tree" style:width="{treeWidth}px">
       <div class="tree-head">
-        <span class="tree-title">{t("tabAssets")}</span>
+        <span class="tree-title"><Icon name="folder" size={14} />{t("tabAssets")}</span>
         <span class="tree-actions">
-          <button class="icon-btn" title={t("newFolder")} onclick={() => createFolder(app.activeAssetFolderId ?? null)}>＋{t("folderIcon")}</button>
-          <button class="icon-btn" title={t("expandAll")} onclick={expandAll}>⇊</button>
-          <button class="icon-btn" title={t("collapseAll")} onclick={collapseAll}>⇈</button>
-          <button class="icon-btn collapse" title={t("collapseTree")} onclick={toggleCollapse}>⇤</button>
+          <IconButton icon="folder" label={t("newFolder")} onclick={() => createFolder(app.activeAssetFolderId ?? null)} />
+          <IconButton icon="expand" label={t("expandAll")} onclick={expandAll} />
+          <IconButton icon="collapse" label={t("collapseAll")} onclick={collapseAll} />
+          <IconButton icon="panel-close" label={t("collapseTree")} onclick={toggleCollapse} />
         </span>
       </div>
 
@@ -352,7 +365,7 @@
             onclick={() => setActiveAssetFolder(null)}
             onkeydown={(e) => e.key === "Enter" && setActiveAssetFolder(null)}
           >
-            <span class="icon">🏠</span>
+            <span class="icon"><Icon name="home" size={13} /></span>
             <span class="name">{t("rootFolder")}</span>
             <span class="count">{currentFiles.length}</span>
           </div>
@@ -388,12 +401,11 @@
                 oncontextmenu={(e) => openMenu(e, "folder", node)}
                 onkeydown={(e) => e.key === "Enter" && (setActiveAssetFolder(node.id), toggleExpanded(node.id))}
               >
-                <span class="icon">{expanded.has(node.id) ? "▾" : "▸"}</span>
+                <span class="icon"><Icon name={expanded.has(node.id) ? "chevron-down" : "chevron-right"} size={13} /></span>
+                <Icon name="folder" size={14} />
                 <span class="name">{node.name}</span>
                 <span class="row-actions">
-                  <button class="icon-btn" title={t("newFolder")} onclick={(e) => { e.stopPropagation(); createFolder(node.id); }}>＋{t("folderIcon")}</button>
-                  <button class="icon-btn" title={t("rename")} onclick={(e) => { e.stopPropagation(); startRename("folder", node); }}>✎</button>
-                  <button class="icon-btn danger" title={t("delete")} onclick={(e) => { e.stopPropagation(); confirming = { kind: "folder", id: node.id, name: node.name }; }}>×</button>
+                  <IconButton icon="more" label={t("moreActions")} onclick={(e) => openMenu(e, "folder", node)} />
                 </span>
               </div>
               {#if dropTarget?.zone === "after" && dropTarget.id === node.id && dropTarget.kind === "folder"}
@@ -413,13 +425,27 @@
     {/if}
 
     <div class="asset-head">
-      <button class="btn-primary" onclick={onUploadClick}>↑ {t("uploadFiles")}</button>
+      <Button variant="primary" icon="upload" onclick={onUploadClick}>{t("uploadFiles")}</Button>
       {#if app.uploads.length > 0}
         <div class="uploads">
           {#each app.uploads as u (u.id)}
             <div class="upload-row" class:error={u.status === "error"}>
-              <span class="up-name">{u.name}</span>
-              <span class="up-status">{u.status === "error" ? t("uploadFailed") : u.status === "done" ? t("done") : fmtSize(u.received)}</span>
+              <div class="transfer-line">
+                <span class="up-name">{u.name}</span>
+                <span class="up-status">{transferLabel(u)}</span>
+                {#if u.status === "uploading"}<IconButton icon="close" size={12} label={t("cancelUpload")} onclick={() => cancelUpload(u.id)} />{/if}
+              </div>
+              {#if u.status === "uploading" && u.size > 0}<progress value={u.received} max={u.size}></progress>{/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+      {#if app.downloads.length > 0}
+        <div class="uploads">
+          {#each app.downloads as d (d.id)}
+            <div class="upload-row" class:error={d.status === "error"}>
+              <div class="transfer-line"><span class="up-name">{d.name}</span><span class="up-status">{transferLabel(d, "download")}</span></div>
+              {#if d.status === "downloading" && d.size > 0}<progress value={d.received} max={d.size}></progress>{/if}
             </div>
           {/each}
         </div>
@@ -430,8 +456,8 @@
       <div class="confirm">
         <span class="confirm-text">{tf(confirming.kind === "folder" ? "deleteAssetFolderConfirm" : "deleteAssetFileConfirm", { name: confirming.name })}</span>
         <div class="confirm-btns">
-          <button class="btn-danger" onclick={confirmDelete}>{t("delete")}</button>
-          <button class="btn-ghost" onclick={() => (confirming = null)}>{t("cancel")}</button>
+          <Button variant="danger" icon="trash" onclick={confirmDelete}>{t("delete")}</Button>
+          <Button onclick={() => (confirming = null)}>{t("cancel")}</Button>
         </div>
       </div>
     {/if}
@@ -467,14 +493,11 @@
                 oncontextmenu={(e) => openMenu(e, "file", file)}
                 onkeydown={(e) => e.key === "Enter" && previewAsset(file)}
               >
-                <span class="f-icon">{mimeIcon(file.mime)}</span>
+                <span class="f-icon"><Icon name={mimeIcon(file.mime)} size={15} /></span>
                 <span class="f-name">{file.name}</span>
                 <span class="f-meta">{fmtSize(file.size)} · {fmtUpdated(file.updatedAt)}</span>
                 <span class="row-actions">
-                  <button class="icon-btn" title={t("openInSystem")} onclick={(e) => { e.stopPropagation(); openAssetInSystem(file); }}>↗</button>
-                  <button class="icon-btn" title={t("download")} onclick={(e) => { e.stopPropagation(); downloadAsset(file); }}>⬇️</button>
-                  <button class="icon-btn" title={t("rename")} onclick={(e) => { e.stopPropagation(); startRename("file", file); }}>✎</button>
-                  <button class="icon-btn danger" title={t("delete")} onclick={(e) => { e.stopPropagation(); confirming = { kind: "file", id: file.id, name: file.name }; }}>×</button>
+                  <IconButton icon="more" label={t("moreActions")} onclick={(e) => openMenu(e, "file", file)} />
                 </span>
               </div>
               {#if dropTarget?.zone === "after" && dropTarget.id === file.id && dropTarget.kind === "file"}
@@ -489,16 +512,18 @@
 
   {#if app.assetPreview}
     <div class="preview-overlay" role="presentation" onclick={closeAssetPreview}>
-      <div class="preview-box" onclick={(e) => e.stopPropagation()}>
+      <div class="preview-box" role="dialog" aria-modal="true" aria-label={app.assetPreview.name} tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === "Escape" && closeAssetPreview()}>
         <div class="preview-head">
           <span class="preview-name">{app.assetPreview.name}</span>
-          <button class="icon-btn close" onclick={closeAssetPreview}>×</button>
+          <IconButton class="close" icon="close" label={t("close")} onclick={closeAssetPreview} />
         </div>
-        {#if app.assetPreview.kind === "image"}
+        {#if app.assetPreview.kind === "loading"}
+          <Loading />
+        {:else if app.assetPreview.kind === "image"}
           <img class="preview-img" src={app.assetPreview.dataUrl} alt={app.assetPreview.name} />
         {:else if app.assetPreview.kind === "media"}
           {#if mediaLoading}
-            <div class="preview-hint">{t("loadingMedia")}</div>
+            <div class="preview-hint"><Loading inline delay={0} /></div>
           {:else if mediaUrl}
             {#if app.assetPreview.mime.startsWith("video/")}
               <!-- svelte-ignore a11y_media_has_caption -->
@@ -512,11 +537,11 @@
           {/if}
         {:else if app.assetPreview.kind === "unsupported"}
           <div class="preview-unsupported">
-            <div class="u-icon">📦</div>
+            <div class="u-icon"><Icon name="file" size={38} /></div>
             <div class="u-text">{t("unsupportedPreviewHint")}</div>
             <div class="u-btns">
-              <button class="btn-primary" onclick={() => openAssetInSystem({ id: app.assetPreview.id })}>↗ {t("openInSystem")}</button>
-              <button class="btn-ghost" onclick={() => downloadAsset(app.assetFiles.find((f) => f.id === app.assetPreview.id) ?? { id: app.assetPreview.id, name: app.assetPreview.name, size: app.assetPreview.size, mime: app.assetPreview.mime })}>⬇️ {t("download")}</button>
+              <Button variant="primary" icon="external" onclick={() => openAssetInSystem({ id: app.assetPreview.id })}>{t("openInSystem")}</Button>
+              <Button icon="download" onclick={() => downloadAsset(app.assetFiles.find((f) => f.id === app.assetPreview.id) ?? { id: app.assetPreview.id, name: app.assetPreview.name, size: app.assetPreview.size, mime: app.assetPreview.mime })}>{t("download")}</Button>
             </div>
           </div>
         {:else}
@@ -529,7 +554,7 @@
 
   {#if dragItem?.started}
     <div class="asset-ghost" style:left="{dragItem.x + 8}px" style:top="{dragItem.y + 6}px">
-      {dragItem.kind === "folder" ? "📁" : "📄"} {dragItem.name}
+      <Icon name={dragItem.kind === "folder" ? "folder" : "file"} size={13} />{dragItem.name}
     </div>
   {/if}
   {#if menu}
@@ -570,7 +595,7 @@
     display: flex; align-items: center; justify-content: space-between;
     padding: 10px 10px 6px;
   }
-  .tree-title { font-weight: 600; opacity: 0.7; font-size: 12px; }
+  .tree-title { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; opacity: 0.7; font-size: 12px; }
   .tree-actions { display: inline-flex; gap: 2px; }
   .tree { list-style: none; margin: 0; padding: 4px; }
   .row-li { position: relative; }
@@ -591,17 +616,8 @@
   .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .count { opacity: 0.45; font-size: 11px; }
   .row-actions { display: none; gap: 1px; }
-  .row:hover .row-actions, .file-row:hover .row-actions { display: inline-flex; }
+  .row:hover .row-actions, .row:focus-within .row-actions, .file-row:hover .row-actions, .file-row:focus-within .row-actions { display: inline-flex; }
 
-  .icon-btn {
-    border: none; background: none; cursor: pointer;
-    opacity: 0.5; padding: 1px 4px; border-radius: 4px; line-height: 1;
-    font-size: 11px;
-  }
-  .icon-btn:hover { opacity: 1; background: var(--color-border, #e4e4e7); }
-  .icon-btn.danger:hover { color: #dc2626; }
-  .icon-btn.collapse { opacity: 0.4; }
-  .icon-btn.close { font-size: 16px; }
 
   .rename-input {
     width: calc(100% - 12px); margin: 2px 0; padding: 4px 6px;
@@ -624,12 +640,6 @@
   }
 
   .asset-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
-  .btn-primary {
-    border: none; cursor: pointer; font: inherit;
-    background: var(--color-primary, #2563eb);
-    color: var(--color-primary-foreground, #fff);
-    padding: 6px 14px; border-radius: var(--radius-md, 6px);
-  }
   .uploads { display: flex; flex-direction: column; gap: 3px; flex: 1; }
   .upload-row {
     display: flex; justify-content: space-between;
@@ -638,8 +648,10 @@
     border-radius: 4px; background: var(--color-muted, #fafafa);
   }
   .upload-row.error { border-color: #dc2626; color: #dc2626; }
-  .up-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .up-status { opacity: 0.6; }
+  .transfer-line { display: flex; align-items: center; gap: 5px; }
+  .up-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .up-status { opacity: 0.6; flex: none; }
+  .upload-row progress { width: 100%; height: 3px; display: block; border: none; margin-top: 3px; accent-color: var(--color-primary, #2563eb); }
 
   .confirm {
     margin: 0 0 10px; padding: 8px; max-width: 420px;
@@ -650,14 +662,7 @@
   }
   .confirm-text { display: block; margin-bottom: 8px; opacity: 0.85; }
   .confirm-btns { display: flex; gap: 6px; }
-  .btn-danger {
-    border: none; cursor: pointer; font: inherit; font-size: 12px;
-    background: #dc2626; color: #fff; padding: 4px 10px; border-radius: 5px;
-  }
-  .btn-ghost {
-    border: 1px solid var(--color-border, #d4d4d8); cursor: pointer;
-    font: inherit; font-size: 12px; background: none; padding: 4px 10px; border-radius: 5px;
-  }
+
 
   .files-empty { padding: 40px 0; text-align: center; opacity: 0.55; }
   .files { list-style: none; margin: 0; padding: 0; }
@@ -712,11 +717,16 @@
 
   .asset-ghost {
     position: fixed; z-index: 1000; pointer-events: none;
+    display: flex; align-items: center; gap: 5px;
     padding: 4px 10px; font-size: 12px; font-weight: 600;
     background: var(--color-card, #fff);
     border: 1px solid var(--color-primary, #2563eb);
     border-radius: var(--radius-md, 6px);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
     opacity: 0.92; transform: rotate(1.5deg);
+  }
+  @media (max-width: 700px) {
+    .doc-tree { position: absolute; inset: 0 auto 0 0; z-index: 25; width: min(240px, 80%) !important; box-shadow: 8px 0 24px rgba(0, 0, 0, 0.12); }
+    .tree-resizer { display: none; }
   }
 </style>

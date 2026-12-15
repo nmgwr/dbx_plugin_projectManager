@@ -6,6 +6,10 @@
   import { t, tf } from "./i18n.js";
   import TaskDrawer from "./TaskDrawer.svelte";
   import ContextMenu from "./ContextMenu.svelte";
+  import Icon from "./Icon.svelte";
+  import IconButton from "./IconButton.svelte";
+  import Loading from "./Loading.svelte";
+  import Button from "./Button.svelte";
 
   // ---- 指针拖拽（pointer-based，webview/沙箱内稳定，拖拽过程完全跟手）----
   // drag: { kind: "task"|"column", id, x, y, width, started }
@@ -213,8 +217,11 @@
 </script>
 
 <div class="board-wrap">
+  {#if app.boardLoading}
+    <div class="board-loading"><Loading /></div>
+  {/if}
   {#if isEmptyBoard && app.columns.length > 0}
-    <div class="board-hint">{t("emptyBoard")} · {t("emptyBoardHint")}</div>
+    <div class="board-hint"><Icon name="board" size={16} /><span>{t("emptyBoard")} · {t("emptyBoardHint")}</span></div>
   {/if}
 
   <div class="board" role="list">
@@ -249,8 +256,7 @@
             <span class="col-name" role="button" tabindex="0" ondblclick={() => startEditCol(col)}>{col.name}</span>
             <span class="count">{tasksOf(col.id).length}</span>
             <span class="col-actions">
-              <button class="icon-btn" title={t("rename")} onclick={() => startEditCol(col)}>✎</button>
-              <button class="icon-btn danger" title={t("delete")} onclick={() => (confirmingColId = col.id)}>×</button>
+              <IconButton icon="more" label={t("moreActions")} onclick={(e) => openColMenu(e, col)} />
             </span>
           {/if}
         </header>
@@ -259,8 +265,8 @@
           <div class="confirm">
             <span class="confirm-text">{tf("deleteColumnConfirm", { name: col.name })}</span>
             <div class="confirm-btns">
-              <button class="btn-danger" onclick={() => { deleteColumn(col.id); confirmingColId = null; }}>{t("delete")}</button>
-              <button class="btn-ghost" onclick={() => (confirmingColId = null)}>{t("cancel")}</button>
+              <Button variant="danger" icon="trash" onclick={() => { deleteColumn(col.id); confirmingColId = null; }}>{t("delete")}</Button>
+              <Button onclick={() => (confirmingColId = null)}>{t("cancel")}</Button>
             </div>
           </div>
         {/if}
@@ -293,20 +299,20 @@
                       <span class="badge label" style:--chip={lb.color || "#6b7280"}>{lb.name}</span>
                     {/each}
                     {#if task.assignee}
-                      <span class="badge assignee">👤 {task.assignee}</span>
+                      <span class="badge assignee"><Icon name="user" size={12} />{task.assignee}</span>
                     {/if}
                     {#if task.subtaskTotal > 0}
-                      <span class="badge" class:done={task.subtaskDone === task.subtaskTotal}>☑ {task.subtaskDone}/{task.subtaskTotal}</span>
+                      <span class="badge" class:done={task.subtaskDone === task.subtaskTotal}><Icon name="task" size={12} />{task.subtaskDone}/{task.subtaskTotal}</span>
                     {/if}
                     {#if task.commentCount > 0}
-                      <span class="badge">💬 {task.commentCount}</span>
+                      <span class="badge"><Icon name="comment" size={12} />{task.commentCount}</span>
                     {/if}
                     {#if task.linkCount > 0}
-                      <span class="badge">📎 {task.linkCount}</span>
+                      <span class="badge"><Icon name="paperclip" size={12} />{task.linkCount}</span>
                     {/if}
                     {#if task.dueDate}
                       <span class="badge" class:overdue={dueStatus(task) === "overdue"} class:today={dueStatus(task) === "today"}>
-                        {dueStatus(task) === "overdue" ? "⚠ " : "📅 "}{task.dueDate.slice(5)}
+                        <Icon name={dueStatus(task) === "overdue" ? "warning" : "calendar"} size={12} />{task.dueDate.slice(5)}
                       </span>
                     {/if}
                   </div>
@@ -332,7 +338,7 @@
             />
           </div>
         {:else}
-          <button class="add-task" onclick={() => { addingInCol = col.id; newTaskTitle = ""; }}>＋ {t("addTask")}</button>
+          <button class="add-task" onclick={() => { addingInCol = col.id; newTaskTitle = ""; }}><Icon name="plus" size={13} />{t("addTask")}</button>
         {/if}
       </section>
     {/each}
@@ -350,7 +356,7 @@
         />
       </div>
     {:else}
-      <button class="add-col" onclick={() => { addingCol = true; newColName = ""; }}>＋ {t("addColumn")}</button>
+      <button class="add-col" onclick={() => { addingCol = true; newColName = ""; }}><Icon name="plus" size={13} />{t("addColumn")}</button>
     {/if}
   </div>
 
@@ -374,8 +380,13 @@
 </div>
 
 <style>
-  .board-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  .board-wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; }
+  .board-loading {
+    position: absolute; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center;
+    background: color-mix(in srgb, var(--color-background, #fff) 80%, transparent);
+  }
   .board-hint {
+    display: flex; align-items: center; gap: 7px;
     margin: 10px 16px 0; padding: 8px 12px;
     border: 1px dashed var(--color-border, #d4d4d8);
     border-radius: var(--radius-md, 6px);
@@ -406,7 +417,7 @@
   .col-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .count { opacity: 0.45; font-size: 11px; }
   .col-actions { margin-left: auto; display: none; gap: 2px; }
-  .column:hover .col-actions { display: inline-flex; }
+  .column:hover .col-actions, .column:focus-within .col-actions { display: inline-flex; }
 
   .col-body { flex: 1; overflow-y: auto; padding: 4px 8px; min-height: 24px; }
 
@@ -428,7 +439,7 @@
     display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 5px;
     font-size: 11px; opacity: 0.75;
   }
-  .badge { white-space: nowrap; }
+  .badge { white-space: nowrap; display: inline-flex; align-items: center; gap: 3px; }
   .badge.label {
     color: var(--chip, #6b7280);
     border: 1px solid var(--chip, #6b7280);
@@ -438,8 +449,6 @@
   .badge.done { color: #16a34a; opacity: 1; }
   .badge.overdue { color: #dc2626; font-weight: 600; opacity: 1; }
   .badge.today { color: #d97706; font-weight: 600; opacity: 1; }
-  .card-del { visibility: hidden; }
-  .card:hover .card-del { visibility: visible; }
 
   .placeholder {
     height: 34px; margin-bottom: 6px;
@@ -464,6 +473,7 @@
   .add-task {
     margin: 0 8px 8px; padding: 7px;
     border: none; background: none; text-align: left;
+    display: flex; align-items: center; gap: 4px;
     border-radius: var(--radius-md, 6px);
     cursor: pointer; opacity: 0.6; font: inherit;
   }
@@ -477,14 +487,6 @@
     background: var(--color-background, #fff); color: inherit;
     outline: none; font: inherit;
   }
-  .card-edit { margin-bottom: 6px; }
-
-  .icon-btn {
-    border: none; background: none; cursor: pointer;
-    opacity: 0.5; padding: 1px 5px; border-radius: 4px; line-height: 1;
-  }
-  .icon-btn:hover { opacity: 1; background: var(--color-border, #e4e4e7); }
-  .icon-btn.danger:hover { color: #dc2626; }
 
   .add-col {
     flex: none; width: 180px; padding: 10px;
@@ -504,12 +506,5 @@
   }
   .confirm-text { display: block; margin-bottom: 8px; opacity: 0.85; }
   .confirm-btns { display: flex; gap: 6px; }
-  .btn-danger {
-    border: none; cursor: pointer; font: inherit; font-size: 12px;
-    background: #dc2626; color: #fff; padding: 4px 10px; border-radius: 5px;
-  }
-  .btn-ghost {
-    border: 1px solid var(--color-border, #d4d4d8); cursor: pointer;
-    font: inherit; font-size: 12px; background: none; padding: 4px 10px; border-radius: 5px;
-  }
+
 </style>

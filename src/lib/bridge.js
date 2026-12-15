@@ -66,7 +66,7 @@ export function base64ToBlobUrl(dataBase64, contentType) {
 export function aiCaps() {
   const c = caps();
   return {
-    ai: !!c.ai,
+    ai: !!c.ai || !!plugin?.ai,
     aiRecommendations: !!c.aiRecommendations,
     observations: !!c.observations,
     aiCompletion: !!c.aiCompletion,

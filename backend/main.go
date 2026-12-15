@@ -45,8 +45,24 @@ func resolveDataDir() string {
 // plugin 持有数据访问层并把 JSON-RPC 方法分发给 service 层。
 // service 层的方法签名与未来云端 REST API 一一对应，UI 不感知存储细节。
 type plugin struct {
-	mu    sync.Mutex
-	store *Store
+	mu      sync.RWMutex
+	writeMu sync.Mutex
+	store   *Store
+}
+
+func readOnlyMethod(method string) bool {
+	switch method {
+	case "workspace/list", "workspace/get",
+		"column/list", "task/list", "task/get", "task/detail",
+		"subtask/list", "comment/list", "label/list",
+		"doc/tree", "doc/get", "doc/imageGet", "link/list",
+		"asset/tree", "asset/downloadChunk", "asset/open", "asset/readText",
+		"storage/getInfo", "system/pickDirectory", "stats/workspace",
+		"mcp/tools", "ai/search", "ai/linkedIds", "ai/sessionList", "ai/sessionGet":
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *plugin) Handle(
@@ -55,8 +71,17 @@ func (p *plugin) Handle(
 	params json.RawMessage,
 	emitter *dbxpluginsdk.Emitter,
 ) (any, *dbxpluginsdk.PluginError) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if method == "storage/setCustom" {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.StorageSetCustom(params)
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !readOnlyMethod(method) {
+		p.writeMu.Lock()
+		defer p.writeMu.Unlock()
+	}
 
 	svc := &Service{store: p.store}
 	switch method {
@@ -125,6 +150,8 @@ func (p *plugin) Handle(
 		return svc.DocCreate(params)
 	case "doc/update":
 		return svc.DocUpdate(params)
+	case "doc/exportMarkdown":
+		return svc.DocExportMarkdown(params)
 	case "doc/move":
 		return svc.DocMove(params)
 	case "doc/delete":
@@ -164,8 +191,6 @@ func (p *plugin) Handle(
 	// 存储位置（走 plugin 方法：需要换 store）
 	case "storage/getInfo":
 		return p.StorageGetInfo()
-	case "storage/setCustom":
-		return p.StorageSetCustom(params)
 	// 系统
 	case "system/pickDirectory":
 		return svc.SystemPickDirectory(params)
@@ -231,7 +256,7 @@ func main() {
 	}
 	metadata := dbxpluginsdk.Metadata{
 		ID:           "com.nmgjiahang.dbx-plugin-pm",
-		Version:      "0.8.1",
+		Version:      "0.8.2",
 		Capabilities: []string{},
 	}
 	server := dbxpluginsdk.NewServer(metadata, &plugin{store: store})

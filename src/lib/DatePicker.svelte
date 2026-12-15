@@ -1,11 +1,15 @@
 <script>
   // 轻量日期选择器：替代原生 input[type=date]（见 doc/交互设计.md——跟手、好看）。
   // value 为 "YYYY-MM-DD" 或 null。
+  import { tick } from "svelte";
   import { t } from "./i18n.js";
+  import Icon from "./Icon.svelte";
 
   let { value = null, placeholder = "", onchange } = $props();
 
   let open = $state(false);
+  let focusedDate = $state(null);
+  let popup = $state(null);
   // 当前浏览的月份（取已选日期或今天）
   let viewYear = $state(0);
   let viewMonth = $state(0); // 0-11
@@ -32,7 +36,33 @@
     const p = parse(value) ?? (() => { const t = parse(today()); return t; })();
     viewYear = p.y;
     viewMonth = p.m;
+    focusedDate = value ?? today();
     open = true;
+    tick().then(() => popup?.querySelector(`[data-date="${focusedDate}"]`)?.focus());
+  }
+
+  async function moveFocus(days) {
+    const d = new Date(focusedDate + "T00:00:00");
+    d.setDate(d.getDate() + days);
+    focusedDate = fmt(d.getFullYear(), d.getMonth(), d.getDate());
+    viewYear = d.getFullYear();
+    viewMonth = d.getMonth();
+    await tick();
+    popup?.querySelector(`[data-date="${focusedDate}"]`)?.focus();
+  }
+
+  function onPickerKeydown(e) {
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+      e.preventDefault();
+      moveFocus({ ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 }[e.key]);
+    } else if (e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      const d = new Date(focusedDate + "T00:00:00");
+      moveFocus(-((d.getDay() + 6) % 7) + (e.key === "End" ? 6 : 0));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      pick(focusedDate);
+    }
   }
 
   function shiftMonth(delta) {
@@ -85,26 +115,33 @@
   function onWindowPointerDown(e) {
     if (open && !e.target.closest(".dp-wrap")) open = false;
   }
+
+  function onWindowKeydown(e) {
+    if (open && e.key === "Escape") {
+      open = false;
+      e.stopPropagation();
+    }
+  }
 </script>
 
-<svelte:window onpointerdown={onWindowPointerDown} />
+<svelte:window onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
 
 <div class="dp-wrap">
   <button class="dp-field" class:empty={!value} onclick={openPicker}>
     <span class="dp-text">{value ?? placeholder}</span>
     {#if value}
-      <span class="dp-clear" role="button" tabindex="0" onclick={clear} onkeydown={(e) => e.key === "Enter" && clear(e)}>×</span>
+      <span class="dp-clear" role="button" tabindex="0" onclick={clear} onkeydown={(e) => e.key === "Enter" && clear(e)}><Icon name="close" size={11} /></span>
     {:else}
-      <span class="dp-cal">▦</span>
+      <span class="dp-cal"><Icon name="calendar" size={13} /></span>
     {/if}
   </button>
 
   {#if open}
-    <div class="dp-pop">
+    <div class="dp-pop" role="dialog" aria-label={t("pickDate")} tabindex="-1" bind:this={popup} onkeydown={onPickerKeydown}>
       <div class="dp-head">
-        <button class="dp-nav" onclick={() => shiftMonth(-1)}>‹</button>
+        <button class="dp-nav" aria-label={t("previousMonth")} onclick={() => shiftMonth(-1)}><Icon name="chevron-right" rotate={180} size={13} /></button>
         <span class="dp-title">{viewYear} {t("yearSuffix")}{monthNames[viewMonth]}</span>
-        <button class="dp-nav" onclick={() => shiftMonth(1)}>›</button>
+        <button class="dp-nav" aria-label={t("nextMonth")} onclick={() => shiftMonth(1)}><Icon name="chevron-right" size={13} /></button>
       </div>
       <div class="dp-grid">
         {#each weekdays as w (w)}
@@ -116,6 +153,8 @@
             class:muted={!c.inMonth}
             class:today={c.date === today()}
             class:selected={c.date === value}
+            data-date={c.date}
+            onfocus={() => (focusedDate = c.date)}
             onclick={() => pick(c.date)}
           >{c.day}</button>
         {/each}
@@ -157,6 +196,7 @@
   .dp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
   .dp-title { font-weight: 600; font-size: 13px; }
   .dp-nav {
+    display: inline-flex; align-items: center; justify-content: center;
     border: none; background: none; cursor: pointer; font-size: 15px;
     width: 26px; height: 26px; border-radius: 6px; color: inherit;
   }
@@ -171,7 +211,7 @@
     aspect-ratio: 1; border-radius: 6px;
     font-size: 12px; color: inherit;
   }
-  .dp-day:hover { background: color-mix(in srgb, var(--color-primary, #2563eb) 12%, transparent); }
+  .dp-day:hover, .dp-day:focus-visible { background: color-mix(in srgb, var(--color-primary, #2563eb) 12%, transparent); outline: none; }
   .dp-day.muted { opacity: 0.3; }
   .dp-day.today { box-shadow: inset 0 0 0 1px var(--color-primary, #2563eb); }
   .dp-day.selected {

@@ -1,3 +1,5 @@
+import { undo as undoCommand, redo as redoCommand } from "@codemirror/commands";
+
 // MdEditor 工具栏：工具定义与插入动作。
 // 工具集可按组件参数裁剪，用户还能通过设置按钮自定义（见 doc/交互设计.md）。
 
@@ -57,23 +59,22 @@ function heading(view, level) {
   view.focus();
 }
 
-function wrap(view, mark) {
+function wrap(view, mark, closing = mark) {
   const { state } = view;
   const sel = state.selection.main;
   const text = state.sliceDoc(sel.from, sel.to);
   const before = state.sliceDoc(Math.max(0, sel.from - mark.length), sel.from);
-  const after = state.sliceDoc(sel.to, sel.to + mark.length);
-  if (before === mark && after === mark) {
-    // 已包裹则解开
+  const after = state.sliceDoc(sel.to, sel.to + closing.length);
+  if (before === mark && after === closing) {
     view.dispatch({
       changes: [
         { from: sel.from - mark.length, to: sel.from },
-        { from: sel.to, to: sel.to + mark.length },
+        { from: sel.to, to: sel.to + closing.length },
       ],
     });
   } else {
     view.dispatch({
-      changes: { from: sel.from, to: sel.to, insert: mark + text + mark },
+      changes: { from: sel.from, to: sel.to, insert: mark + text + closing },
       selection: { anchor: sel.from + mark.length, head: sel.to + mark.length },
     });
   }
@@ -92,33 +93,58 @@ function insertLink(view, linkText, linkUrl) {
   view.focus();
 }
 
-function insertBlock(view, text) {
+function insertBlock(view, text, cursorOffset = null) {
   const { state } = view;
   const sel = state.selection.main;
   view.dispatch({
     changes: { from: sel.from, to: sel.to, insert: text },
+    selection: cursorOffset === null ? undefined : { anchor: sel.from + cursorOffset },
     scrollIntoView: true,
   });
   view.focus();
 }
 
+function clearFormatting(view) {
+  const { state } = view;
+  const sel = state.selection.main;
+  if (sel.empty) return view.focus();
+  const text = state.sliceDoc(sel.from, sel.to)
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/^\s*(?:[-*+]\s+\[[ xX]\]|#{1,6}|>|[-*+]|\d+\.)\s+/gm, "")
+    .replace(/<\/?u>|\*\*|__|~~|==|`|\$/g, "")
+    .replace(/\*([^*]+)\*/g, "$1");
+  view.dispatch({ changes: { from: sel.from, to: sel.to, insert: text }, scrollIntoView: true });
+  view.focus();
+}
+
 // 全部工具。id 稳定（用户自定义记录的是 id）。
 export const ALL_TOOLS = [
-  { id: "heading", icon: "H", kind: "heading" },
-  { id: "bold", icon: "B", run: (v) => wrap(v, "**") },
-  { id: "italic", icon: "I", run: (v) => wrap(v, "*") },
-  { id: "strike", icon: "S̶", run: (v) => wrap(v, "~~") },
-  { id: "mark", icon: "M", run: (v) => wrap(v, "==") },
-  { id: "ul", icon: "•≡", run: (v) => linePrefix(v, "- ") },
-  { id: "ol", icon: "1≡", run: (v) => linePrefix(v, "1. ") },
-  { id: "task", icon: "☑", run: (v) => linePrefix(v, "- [ ] ") },
-  { id: "quote", icon: "❝", run: (v) => linePrefix(v, "> ") },
-  { id: "code", icon: "</>", run: (v) => wrap(v, "`") },
-  { id: "codeblock", icon: "{ }", run: (v) => insertBlock(v, "\n```\n\n```\n") },
-  { id: "link", icon: "🔗", kind: "link" },
-  { id: "image", icon: "🖼", kind: "image" }, // 选图/粘贴插图，存 数据目录/files/images/，逻辑在 MdEditor
-  { id: "table", icon: "▦", run: (v) => insertBlock(v, "\n|  |  |\n| --- | --- |\n|  |  |\n") },
-  { id: "hr", icon: "—", run: (v) => insertBlock(v, "\n\n---\n\n") },
+  { id: "undo", run: (v) => { undoCommand(v); v.focus(); } },
+  { id: "redo", run: (v) => { redoCommand(v); v.focus(); } },
+  { id: "heading", kind: "heading" },
+  { id: "bold", run: (v) => wrap(v, "**") },
+  { id: "italic", run: (v) => wrap(v, "*") },
+  { id: "underline", run: (v) => wrap(v, "<u>", "</u>") },
+  { id: "strike", run: (v) => wrap(v, "~~") },
+  { id: "mark", run: (v) => wrap(v, "==") },
+  { id: "code", run: (v) => wrap(v, "`") },
+  { id: "ul", run: (v) => linePrefix(v, "- ") },
+  { id: "ol", run: (v) => linePrefix(v, "1. ") },
+  { id: "task", run: (v) => linePrefix(v, "- [ ] ") },
+  { id: "quote", run: (v) => linePrefix(v, "> ") },
+  { id: "link", kind: "link" },
+  { id: "image", kind: "image" }, // 选图/粘贴插图，存 数据目录/files/images/，逻辑在 MdEditor
+  { id: "table", run: (v) => insertBlock(v, "\n|  |  |\n| --- | --- |\n|  |  |\n", 3) },
+  { id: "codeblock", run: (v) => insertBlock(v, "\n```\n\n```\n", 5) },
+  { id: "math", run: (v) => wrap(v, "$") },
+  { id: "mathblock", run: (v) => insertBlock(v, "\n$$\n\n$$\n", 4) },
+  { id: "hr", run: (v) => insertBlock(v, "\n\n---\n\n") },
+  { id: "ai", kind: "ai" },
+  { id: "clear", run: clearFormatting },
+  { id: "source", kind: "source" },
+  { id: "toc", kind: "toc" },
+  { id: "readonly", kind: "readonly" },
 ];
 
 export const TOOL_MAP = Object.fromEntries(ALL_TOOLS.map((tool) => [tool.id, tool]));
@@ -131,6 +157,6 @@ export function runTool(view, toolId, ctx) {
   } else if (tool.kind === "link") {
     insertLink(view, ctx?.text ?? "链接文字", ctx?.url ?? "https://");
   } else {
-    tool.run(view);
+    tool.run?.(view);
   }
 }

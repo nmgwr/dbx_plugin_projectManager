@@ -16,6 +16,10 @@ function inline(node) {
     if (n.nodeType !== Node.ELEMENT_NODE) return "";
     const tag = n.tagName.toLowerCase();
     const inner = inline(n);
+    if (tag === "span" && n.classList.contains("md-math")) {
+      const source = n.querySelector('annotation[encoding="application/x-tex"]')?.textContent ?? text(n);
+      return `$${source}$`;
+    }
     switch (tag) {
       case "b": case "strong": return inner.trim() ? `**${inner.trim()}**` : inner;
       case "i": case "em": return inner.trim() ? `*${inner.trim()}*` : inner;
@@ -32,7 +36,8 @@ function inline(node) {
         return /^https?:|^data:image\//.test(src) ? `![${alt}](${src})` : "";
       }
       case "br": return "  \n";
-      case "span": case "font": case "u": case "mark":
+      case "u": return `<u>${inner}</u>`;
+      case "span": case "font": case "mark":
         return tag === "mark" ? `==${inner.trim()}==` : inner;
       default:
         return inner;
@@ -99,6 +104,15 @@ function block(node) {
     }
   }
   return out.join("\n\n");
+}
+
+export function htmlInlineToMd(html) {
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    return inline(doc.body).replace(/\s*\n\s*/g, " ").trim();
+  } catch {
+    return "";
+  }
 }
 
 // 入口：HTML 字符串 → Markdown；解析失败返回空串（调用方回退纯文本粘贴）

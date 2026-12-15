@@ -13,6 +13,11 @@
     linkAsset, unlinkAsset, openAssetInTab,
   } from "./store.svelte.js";
   import { filterLinkCandidates, docLinkTreeRows, assetLinkTreeRows } from "./linkPicker.js";
+  import Icon from "./Icon.svelte";
+  import IconButton from "./IconButton.svelte";
+  import Loading from "./Loading.svelte";
+  import Button from "./Button.svelte";
+  import { mdToHtml } from "./ai/mdview.js";
 
   let newSubtask = $state("");
   let newComment = $state("");
@@ -24,11 +29,11 @@
   let linkOpen = $state(false);
   let linkSearch = $state("");
   let linkExpanded = $state(new Set());
-  let docLinkRoot;
+  let docLinkRoot = $state(null);
   let assetLinkOpen = $state(false);
   let assetLinkSearch = $state("");
   let assetLinkExpanded = $state(new Set());
-  let assetLinkRoot;
+  let assetLinkRoot = $state(null);
 
   const d = $derived(app.drawer);
   const priorities = ["none", "low", "medium", "high", "urgent"];
@@ -140,11 +145,17 @@
       assetLinkOpen = false;
       return;
     }
-    if (app.drawer) closeTask();
+    if (app.drawer || app.drawerLoading) closeTask();
   }
 </script>
 
 <svelte:window onkeydown={onWindowKeydown} onpointerdown={onWindowPointerDown} />
+
+{#if app.drawerLoading}
+  <div class="overlay" role="presentation">
+    <aside class="drawer loading-drawer"><Loading /></aside>
+  </div>
+{/if}
 
 {#if d}
   <div class="overlay" role="presentation" onpointerdown={onOverlayPointerDown}>
@@ -155,7 +166,7 @@
           value={d.task.title}
           onchange={(e) => e.currentTarget.value.trim() && saveTaskFields({ title: e.currentTarget.value.trim() })}
         />
-        <button class="icon-btn close" title="Esc" onclick={closeTask}>×</button>
+        <IconButton class="close" icon="close" label="Esc" onclick={closeTask} />
       </header>
 
       <div class="body">
@@ -204,13 +215,14 @@
         <section class="section">
           <h3 class="section-title">{t("description")}</h3>
           {#key d.task.id}
+            {@const editorTaskId = d.task.id}
             <MdEditor
               value={d.task.descriptionMd}
               placeholder={t("descriptionPlaceholder")}
               toolbarDefault={false}
               defaultTools={["heading", "bold", "ul", "ol", "link"]}
               minHeight={80}
-              onchange={(v) => saveTaskFields({ descriptionMd: v })}
+              onchange={(v) => saveTaskFields({ descriptionMd: v }, editorTaskId)}
             />
           {/key}
         </section>
@@ -238,7 +250,7 @@
                   onchange={(e) => toggleSubtask(st.id, e.currentTarget.checked)}
                 />
                 <span class="subtask-title" class:done={st.done}>{st.title}</span>
-                <button class="icon-btn row-del" onclick={() => removeSubtask(st.id)}>×</button>
+                <IconButton class="row-del" icon="trash" danger label={t("delete")} onclick={() => removeSubtask(st.id)} />
               </li>
             {/each}
           </ul>
@@ -268,7 +280,7 @@
                     class="label-del"
                     title={t("detachLabel")}
                     onclick={() => toggleTaskLabel(lb.id)}
-                  >×</button>
+                  ><Icon name="close" size={10} /></button>
                 {/if}
               </span>
             {/each}
@@ -283,7 +295,7 @@
                 onblur={submitLabel}
               />
             {:else}
-              <button class="label-chip ghost" onclick={() => (addingLabel = true)}>＋ {t("newLabel")}</button>
+              <button class="label-chip ghost" onclick={() => (addingLabel = true)}><Icon name="plus" size={12} />{t("newLabel")}</button>
               {#if d.labels.length > 0}
                 <button class="label-chip ghost" onclick={() => (managingLabels = !managingLabels)}>{t("manageLabels")}</button>
               {/if}
@@ -298,11 +310,11 @@
                   {#if confirmingLabelId === lb.id}
                     <span class="manage-confirm">
                       {tf("deleteLabelConfirm", { name: lb.name })}
-                      <button class="btn-danger" onclick={() => { deleteLabel(lb.id); confirmingLabelId = null; }}>{t("delete")}</button>
-                      <button class="btn-ghost" onclick={() => (confirmingLabelId = null)}>{t("cancel")}</button>
+                      <Button variant="danger" icon="trash" onclick={() => { deleteLabel(lb.id); confirmingLabelId = null; }}>{t("delete")}</Button>
+                      <Button onclick={() => (confirmingLabelId = null)}>{t("cancel")}</Button>
                     </span>
                   {:else}
-                    <button class="icon-btn row-del-visible" title={t("delete")} onclick={() => (confirmingLabelId = lb.id)}>×</button>
+                    <IconButton class="row-del-visible" icon="trash" danger label={t("delete")} onclick={() => (confirmingLabelId = lb.id)} />
                   {/if}
                 </li>
               {/each}
@@ -318,15 +330,15 @@
               {#each d.linkedDocs as doc (doc.id)}
                 <li class="link-item">
                   <button class="link-open" title={t("openDocHint")} onclick={() => openDocInTab(doc.id)}>
-                    📄 {doc.title}
+                    <Icon name="doc" size={13} />{doc.title}
                   </button>
-                  <button class="icon-btn row-del-visible" title={t("unlink")} onclick={() => unlinkDoc(doc.id)}>×</button>
+                  <IconButton class="row-del-visible" icon="close" label={t("unlink")} onclick={() => unlinkDoc(doc.id)} />
                 </li>
               {/each}
             </ul>
           {/if}
           <div class="link-add" bind:this={docLinkRoot}>
-            <button class="label-chip ghost" onclick={() => toggleLinkPicker("doc")}>＋ {t("addLink")}</button>
+            <button class="label-chip ghost" onclick={() => toggleLinkPicker("doc")}><Icon name="plus" size={12} />{t("addLink")}</button>
             {#if linkOpen}
               <div class="link-pop">
                 {#if app.docTree.filter((x) => !x.isFolder).length === 0}
@@ -338,7 +350,7 @@
                     {#if linkSearch.trim()}
                       {#each linkCandidates as cand (cand.id)}
                         <li>
-                          <button class="cand" onclick={() => { linkDoc(cand.id); linkOpen = false; }}>📄 {cand.title}</button>
+                          <button class="cand" onclick={() => { linkDoc(cand.id); linkOpen = false; }}><Icon name="doc" size={12} />{cand.title}</button>
                         </li>
                       {/each}
                       {#if linkCandidates.length === 0}
@@ -353,15 +365,15 @@
                               style:padding-left="{row.depth * 16 + 6}px"
                               onclick={() => toggleExpanded("doc", row.node.id)}
                             >
-                              <span class="tree-caret">{linkExpanded.has(row.node.id) ? "▾" : "▸"}</span>
-                              📁 {row.node.title}
+                              <span class="tree-caret"><Icon name={linkExpanded.has(row.node.id) ? "chevron-down" : "chevron-right"} size={11} /></span>
+                              <Icon name="folder" size={12} />{row.node.title}
                             </button>
                           {:else}
                             <button
                               class="cand"
                               style:padding-left="{row.depth * 16 + 24}px"
                               onclick={() => { linkDoc(row.node.id); linkOpen = false; }}
-                            >📄 {row.node.title}</button>
+                            ><Icon name="doc" size={12} />{row.node.title}</button>
                           {/if}
                         </li>
                       {/each}
@@ -384,15 +396,15 @@
               {#each d.linkedAssets as file (file.id)}
                 <li class="link-item">
                   <button class="link-open" title={t("openAssetHint")} onclick={() => openAssetInTab(file.id)}>
-                    📎 {file.title}
+                    <Icon name="paperclip" size={13} />{file.title}
                   </button>
-                  <button class="icon-btn row-del-visible" title={t("unlink")} onclick={() => unlinkAsset(file.id)}>×</button>
+                  <IconButton class="row-del-visible" icon="close" label={t("unlink")} onclick={() => unlinkAsset(file.id)} />
                 </li>
               {/each}
             </ul>
           {/if}
           <div class="link-add" bind:this={assetLinkRoot}>
-            <button class="label-chip ghost" onclick={() => toggleLinkPicker("asset")}>＋ {t("addAssetLink")}</button>
+            <button class="label-chip ghost" onclick={() => toggleLinkPicker("asset")}><Icon name="plus" size={12} />{t("addAssetLink")}</button>
             {#if assetLinkOpen}
               <div class="link-pop">
                 {#if app.assetFiles.length === 0}
@@ -404,7 +416,7 @@
                     {#if assetLinkSearch.trim()}
                       {#each assetCandidates as cand (cand.id)}
                         <li>
-                          <button class="cand" onclick={() => { linkAsset(cand.id); assetLinkOpen = false; }}>📎 {cand.name}</button>
+                          <button class="cand" onclick={() => { linkAsset(cand.id); assetLinkOpen = false; }}><Icon name="paperclip" size={12} />{cand.name}</button>
                         </li>
                       {/each}
                       {#if assetCandidates.length === 0}
@@ -419,15 +431,15 @@
                               style:padding-left="{row.depth * 16 + 6}px"
                               onclick={() => toggleExpanded("asset", row.node.id)}
                             >
-                              <span class="tree-caret">{assetLinkExpanded.has(row.node.id) ? "▾" : "▸"}</span>
-                              📁 {row.node.name}
+                              <span class="tree-caret"><Icon name={assetLinkExpanded.has(row.node.id) ? "chevron-down" : "chevron-right"} size={11} /></span>
+                              <Icon name="folder" size={12} />{row.node.name}
                             </button>
                           {:else}
                             <button
                               class="cand"
                               style:padding-left="{row.depth * 16 + 24}px"
                               onclick={() => { linkAsset(row.node.id); assetLinkOpen = false; }}
-                            >📎 {row.node.name}</button>
+                            ><Icon name="paperclip" size={12} />{row.node.name}</button>
                           {/if}
                         </li>
                       {/each}
@@ -448,10 +460,10 @@
           <ul class="comment-list">
             {#each d.comments as c (c.id)}
               <li class="comment">
-                <div class="comment-text">{c.contentMd}</div>
+                <div class="comment-text md">{@html mdToHtml(c.contentMd)}</div>
                 <div class="comment-meta">
                   <span>{relTime(c.createdAt)}</span>
-                  <button class="icon-btn row-del" onclick={() => removeComment(c.id)}>×</button>
+                  <IconButton class="row-del" icon="trash" danger label={t("delete")} onclick={() => removeComment(c.id)} />
                 </div>
               </li>
             {/each}
@@ -466,16 +478,16 @@
             }}
           ></textarea>
           <div class="comment-actions">
-            <button class="btn-send" disabled={!newComment.trim()} onclick={submitComment}>{t("send")}</button>
+            <Button variant="primary" icon="send" disabled={!newComment.trim()} onclick={submitComment}>{t("send")}</Button>
           </div>
         </section>
 
-        <button class="btn-delete-task" onclick={() => (confirmingDelete = true)}>{t("deleteTask")}</button>
+        <Button class="btn-delete-task" variant="danger" icon="trash" onclick={() => (confirmingDelete = true)}>{t("deleteTask")}</Button>
         {#if confirmingDelete}
           <div class="confirm">
             <div class="confirm-btns">
-              <button class="btn-danger" onclick={() => { deleteTask(d.task.id); }}>{t("delete")}</button>
-              <button class="btn-ghost" onclick={() => (confirmingDelete = false)}>{t("cancel")}</button>
+              <Button variant="danger" icon="trash" onclick={() => { deleteTask(d.task.id); }}>{t("delete")}</Button>
+              <Button onclick={() => (confirmingDelete = false)}>{t("cancel")}</Button>
             </div>
           </div>
         {/if}
@@ -502,6 +514,7 @@
     to { transform: translateX(0); opacity: 1; }
   }
 
+  .loading-drawer { display: flex; align-items: center; justify-content: center; }
   .head {
     display: flex; align-items: center; gap: 8px;
     padding: 12px 14px;
@@ -513,12 +526,6 @@
     border-radius: var(--radius-md, 6px); padding: 4px 6px;
   }
   .title-input:focus { background: color-mix(in srgb, var(--color-primary, #2563eb) 8%, transparent); }
-  .icon-btn {
-    border: none; background: none; cursor: pointer;
-    opacity: 0.5; padding: 2px 6px; border-radius: 4px; line-height: 1;
-  }
-  .icon-btn:hover { opacity: 1; background: var(--color-border, #e4e4e7); }
-  .close { font-size: 16px; }
 
   .body { flex: 1; overflow-y: auto; padding: 14px; }
 
@@ -539,12 +546,6 @@
   }
   .progress { font-weight: 400; opacity: 0.7; }
 
-  .desc {
-    width: 100%; resize: vertical; font: inherit; color: inherit;
-    padding: 8px; border: 1px solid var(--color-border, #d4d4d8);
-    border-radius: var(--radius-md, 6px);
-    background: var(--color-background, #fff);
-  }
 
   .progress-bar {
     height: 4px; border-radius: 2px; overflow: hidden;
@@ -562,8 +563,8 @@
   .subtask:hover { background: color-mix(in srgb, var(--color-primary, #2563eb) 6%, transparent); }
   .subtask-title { flex: 1; }
   .subtask-title.done { text-decoration: line-through; opacity: 0.45; }
-  .row-del { visibility: hidden; }
-  .subtask:hover .row-del, .comment:hover .row-del { visibility: visible; }
+  :global(.row-del) { visibility: hidden; }
+  .subtask:hover :global(.row-del), .subtask:focus-within :global(.row-del), .comment:hover :global(.row-del), .comment:focus-within :global(.row-del) { visibility: visible; }
 
   .inline-input {
     width: 100%; padding: 6px 8px; font: inherit; color: inherit;
@@ -589,8 +590,8 @@
   .label-manage li {
     display: flex; align-items: center; gap: 8px; padding: 4px 0;
   }
-  .label-manage .row-del-visible { opacity: 0.6; }
-  .label-manage .row-del-visible:hover { opacity: 1; color: #dc2626; }
+  .label-manage :global(.row-del-visible) { opacity: 0.6; }
+  .label-manage :global(.row-del-visible:hover) { opacity: 1; color: #dc2626; }
   .manage-confirm { font-size: 12px; opacity: 0.85; display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 
   .link-list { list-style: none; margin: 0 0 6px; padding: 0; }
@@ -600,6 +601,7 @@
   }
   .link-item:hover { background: color-mix(in srgb, var(--color-primary, #2563eb) 6%, transparent); }
   .link-open {
+    display: inline-flex; align-items: center; gap: 5px; min-width: 0;
     border: none; background: none; cursor: pointer;
     font: inherit; color: var(--color-primary, #2563eb);
     padding: 0; text-align: left;
@@ -633,6 +635,7 @@
   .tree-caret { width: 12px; flex: none; opacity: 0.55; }
   .link-empty { padding: 6px; font-size: 12px; opacity: 0.55; }
   .label-chip {
+    display: inline-flex; align-items: center; gap: 4px;
     border: 1.5px solid var(--chip, #6b7280);
     background: none; color: var(--chip, #6b7280);
     border-radius: 999px; padding: 2px 10px; font-size: 12px;
@@ -657,6 +660,11 @@
     background: var(--color-muted, #fafafa);
   }
   .comment-text { white-space: pre-wrap; word-break: break-word; }
+  .comment-text.md { white-space: normal; }
+  .comment-text.md :global(p) { margin: 3px 0; }
+  .comment-text.md :global(ul), .comment-text.md :global(ol) { margin: 4px 0; padding-left: 18px; }
+  .comment-text.md :global(pre) { overflow-x: auto; padding: 6px; background: var(--color-background, #fff); }
+  .comment-text.md :global(a) { color: var(--color-primary, #2563eb); }
   .comment-meta {
     display: flex; justify-content: space-between; align-items: center;
     margin-top: 4px; font-size: 11px; opacity: 0.5;
@@ -668,29 +676,8 @@
     background: var(--color-background, #fff);
   }
   .comment-actions { display: flex; justify-content: flex-end; margin-top: 6px; }
-  .btn-send {
-    border: none; cursor: pointer; font: inherit; font-size: 12px;
-    background: var(--color-primary, #2563eb);
-    color: var(--color-primary-foreground, #fff);
-    padding: 5px 14px; border-radius: var(--radius-md, 6px);
-  }
-  .btn-send:disabled { opacity: 0.4; cursor: default; }
-
-  .btn-delete-task {
-    width: 100%; margin-top: 8px; padding: 7px;
-    border: 1px solid #dc2626; color: #dc2626;
-    background: none; border-radius: var(--radius-md, 6px);
-    cursor: pointer; font: inherit; font-size: 12px;
-  }
-  .btn-delete-task:hover { background: #dc2626; color: #fff; }
+  :global(.btn-delete-task) { width: 100%; margin-top: 8px; }
   .confirm { margin-top: 8px; }
   .confirm-btns { display: flex; gap: 6px; }
-  .btn-danger {
-    border: none; cursor: pointer; font: inherit; font-size: 12px;
-    background: #dc2626; color: #fff; padding: 4px 10px; border-radius: 5px;
-  }
-  .btn-ghost {
-    border: 1px solid var(--color-border, #d4d4d8); cursor: pointer;
-    font: inherit; font-size: 12px; background: none; padding: 4px 10px; border-radius: 5px;
-  }
+
 </style>

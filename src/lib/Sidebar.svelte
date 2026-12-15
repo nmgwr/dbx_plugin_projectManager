@@ -3,6 +3,10 @@
   import { fileTransfer } from "./bridge.js";
   import { t, tf } from "./i18n.js";
   import ContextMenu from "./ContextMenu.svelte";
+  import IconButton from "./IconButton.svelte";
+  import Button from "./Button.svelte";
+  import Loading from "./Loading.svelte";
+  import Modal from "./Modal.svelte";
 
   let { onselect } = $props();
 
@@ -16,6 +20,9 @@
   let modalName = $state("");
   let modalDesc = $state("");
   let modalColor = $state("");
+  let creatingBusy = $state(false);
+  let modalBusy = $state(false);
+  let iconBusy = $state(false);
 
   const palette = ["#2563eb", "#16a34a", "#d97706", "#dc2626", "#7c3aed", "#0891b2"];
 
@@ -25,10 +32,15 @@
 
   async function submitCreate() {
     const name = newName.trim();
-    if (!name) return;
-    await createWorkspace({ name, color: pickColor() });
-    newName = "";
-    creating = false;
+    if (!name || creatingBusy) return;
+    creatingBusy = true;
+    try {
+      await createWorkspace({ name, color: pickColor() });
+      newName = "";
+      creating = false;
+    } finally {
+      creatingBusy = false;
+    }
   }
 
   function onEditKeydown(e, submit) {
@@ -76,18 +88,24 @@
 
   async function saveModal() {
     const name = modalName.trim();
-    if (!name) return;
-    await updateWorkspace(editModalId, { name, description: modalDesc.trim(), color: modalColor });
-    editModalId = null;
+    if (!name || modalBusy) return;
+    modalBusy = true;
+    try {
+      await updateWorkspace(editModalId, { name, description: modalDesc.trim(), color: modalColor });
+      editModalId = null;
+    } finally {
+      modalBusy = false;
+    }
   }
 
   // 图标：选图片 → 裁 64px → dataUrl（doc/交互设计.md 第 2 节就地编辑）
   async function pickIcon() {
     const ft = fileTransfer();
-    if (!ft?.pick) return;
+    if (!ft?.pick || iconBusy) return;
+    iconBusy = true;
     const { files } = await ft.pick({ multiple: false });
     const f = files?.[0];
-    if (!f) return;
+    if (!f) { iconBusy = false; return; }
     try {
       const chunk = await ft.read(f.handleId, 0, 4 * 1024 * 1024);
       await ft.cancel(f.handleId);
@@ -107,9 +125,11 @@
         canvas.getContext("2d").drawImage(img, (size - w) / 2, (size - h) / 2, w, h);
         await updateWorkspace(editModalId, { icon: canvas.toDataURL("image/png") });
         URL.revokeObjectURL(url);
+        iconBusy = false;
       };
+      img.onerror = () => { URL.revokeObjectURL(url); iconBusy = false; };
       img.src = url;
-    } catch { /* 读取失败静默 */ }
+    } catch { iconBusy = false; }
   }
 
   async function clearIcon() {
@@ -124,7 +144,7 @@
 <aside class="sidebar">
   <div class="header">
     <span class="title">{t("workspaces")}</span>
-    <button class="icon-btn" title={t("newWorkspace")} onclick={() => { creating = true; newName = ""; }}>＋</button>
+    <IconButton icon="plus" label={t("newWorkspace")} onclick={() => { creating = true; newName = ""; }} />
   </div>
 
   {#if creating}
@@ -138,6 +158,7 @@
         onkeydown={(e) => onEditKeydown(e, submitCreate)}
         onblur={submitCreate}
       />
+      {#if creatingBusy}<Loading inline />{/if}
     </div>
   {/if}
 
@@ -145,7 +166,7 @@
     <div class="empty">
       <div class="empty-title">{t("emptyWorkspaces")}</div>
       <div class="empty-hint">{t("emptyWorkspacesHint")}</div>
-      <button class="btn-primary" onclick={() => (creating = true)}>{t("newWorkspace")}</button>
+      <Button variant="primary" icon="plus" onclick={() => (creating = true)}>{t("newWorkspace")}</Button>
     </div>
   {/if}
 
@@ -183,16 +204,16 @@
               {/if}
             </div>
             <span class="actions">
-              <button class="icon-btn" title={t("editInfo")} onclick={(e) => { e.stopPropagation(); openEditModal(ws); }}>⚙</button>
-              <button class="icon-btn danger" title={t("delete")} onclick={(e) => { e.stopPropagation(); confirmingDeleteId = ws.id; }}>×</button>
+              <IconButton icon="settings" label={t("editInfo")} onclick={(e) => { e.stopPropagation(); openEditModal(ws); }} />
+              <IconButton icon="trash" danger label={t("delete")} onclick={(e) => { e.stopPropagation(); confirmingDeleteId = ws.id; }} />
             </span>
           </div>
           {#if confirmingDeleteId === ws.id}
             <div class="confirm">
               <span class="confirm-text">{tf("deleteWorkspaceConfirm", { name: ws.name })}</span>
               <div class="confirm-btns">
-                <button class="btn-danger" onclick={() => confirmDelete(ws.id)}>{t("delete")}</button>
-                <button class="btn-ghost" onclick={() => (confirmingDeleteId = null)}>{t("cancel")}</button>
+                <Button variant="danger" icon="trash" onclick={() => confirmDelete(ws.id)}>{t("delete")}</Button>
+                <Button onclick={() => (confirmingDeleteId = null)}>{t("cancel")}</Button>
               </div>
             </div>
           {/if}
@@ -209,9 +230,7 @@
 {#if editModalId}
   {@const ws = app.workspaces.find((w) => w.id === editModalId)}
   {#if ws}
-    <div class="modal-overlay" role="presentation" onclick={() => (editModalId = null)}>
-      <div class="modal" onclick={(e) => e.stopPropagation()}>
-        <h3 class="modal-title">{t("editInfo")}</h3>
+    <Modal title={t("editInfo")} onclose={() => (editModalId = null)}>
         <div class="icon-row">
           {#if wsIcon(ws)}
             <img class="ws-icon big" src={ws.icon} alt="" />
@@ -219,9 +238,9 @@
             <span class="ws-icon big color" style:background={modalColor || "var(--color-primary, #2563eb)"}></span>
           {/if}
           <div class="icon-actions">
-            <button class="btn-ghost" onclick={pickIcon}>{t("uploadIcon")}</button>
+            <Button icon="image" busy={iconBusy} onclick={pickIcon}>{t("uploadIcon")}</Button>
             {#if wsIcon(ws)}
-              <button class="btn-ghost danger" onclick={clearIcon}>{t("clearIcon")}</button>
+              <Button onclick={clearIcon}>{t("clearIcon")}</Button>
             {/if}
           </div>
         </div>
@@ -248,11 +267,10 @@
           <textarea class="field-input area" rows="3" bind:value={modalDesc} placeholder={t("descPlaceholder")}></textarea>
         </label>
         <div class="modal-actions">
-          <button class="btn-primary" onclick={saveModal}>{t("save")}</button>
-          <button class="btn-ghost" onclick={() => (editModalId = null)}>{t("cancel")}</button>
+          <Button variant="primary" busy={modalBusy} onclick={saveModal}>{t("save")}</Button>
+          <Button onclick={() => (editModalId = null)}>{t("cancel")}</Button>
         </div>
-      </div>
-    </div>
+    </Modal>
   {/if}
 {/if}
 
@@ -291,14 +309,8 @@
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .actions { display: none; gap: 2px; }
-  .card:hover .actions { display: inline-flex; }
+  .card:hover .actions, .card:focus-within .actions { display: inline-flex; }
 
-  .icon-btn {
-    border: none; background: none; cursor: pointer;
-    opacity: 0.5; padding: 2px 5px; border-radius: 4px; line-height: 1;
-  }
-  .icon-btn:hover { opacity: 1; background: var(--color-border, #e4e4e7); }
-  .icon-btn.danger:hover { color: #dc2626; }
 
   .input {
     width: 100%; margin: 4px 0; padding: 7px 8px;
@@ -312,12 +324,6 @@
   .empty { padding: 24px 14px; text-align: center; }
   .empty-title { font-weight: 600; margin-bottom: 6px; }
   .empty-hint { opacity: 0.55; font-size: 12px; margin-bottom: 14px; }
-  .btn-primary {
-    border: none; cursor: pointer; font: inherit;
-    background: var(--color-primary, #2563eb);
-    color: var(--color-primary-foreground, #fff);
-    padding: 6px 14px; border-radius: var(--radius-md, 6px);
-  }
 
   .confirm {
     margin: 2px 4px 6px; padding: 8px;
@@ -328,28 +334,8 @@
   }
   .confirm-text { display: block; margin-bottom: 8px; opacity: 0.85; }
   .confirm-btns { display: flex; gap: 6px; }
-  .btn-danger {
-    border: none; cursor: pointer; font: inherit; font-size: 12px;
-    background: #dc2626; color: #fff; padding: 4px 10px; border-radius: 5px;
-  }
-  .btn-ghost {
-    border: 1px solid var(--color-border, #d4d4d8); cursor: pointer;
-    font: inherit; font-size: 12px; background: none; padding: 4px 10px; border-radius: 5px;
-  }
-  .btn-ghost.danger { color: #dc2626; border-color: #dc2626; }
 
-  .modal-overlay {
-    position: fixed; inset: 0; z-index: 300;
-    background: rgba(0, 0, 0, 0.3);
-    display: flex; align-items: center; justify-content: center;
-  }
-  .modal {
-    width: 320px; padding: 16px;
-    background: var(--color-background, #fff);
-    border-radius: var(--radius-lg, 10px);
-    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.25);
-  }
-  .modal-title { font-size: 14px; font-weight: 700; margin: 0 0 12px; }
+
   .icon-row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
   .icon-actions { display: flex; flex-direction: column; gap: 4px; }
   .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
@@ -368,4 +354,9 @@
   }
   .swatch.on { border-color: var(--color-foreground, #18181b); }
   .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+  @media (max-width: 700px) {
+    .sidebar { width: 168px; }
+    .ws-desc { display: none; }
+    .card { padding: 6px; }
+  }
 </style>

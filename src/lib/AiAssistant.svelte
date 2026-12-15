@@ -11,6 +11,9 @@
   import { rpc, aiCaps, aiListModels, pickDefaultModel, aiGenerateText, loadUiState, saveUiState } from "./bridge.js";
   import { DEFAULT_AGENT_ROUNDS, isWriteTool, scopeOfTab, buildSystemPrompt, buildPrompt, parseAction, execTool, describeWrite, logAI, flushAILogs } from "./ai/agent.js";
   import { mdToHtml } from "./ai/mdview.js";
+  import Icon from "./Icon.svelte";
+  import IconButton from "./IconButton.svelte";
+  import Loading from "./Loading.svelte";
   import aiIdleUrl from "../assets/ai-idle.png?inline";
   import aiWorkingUrl from "../assets/ai-working.gif?inline";
   import { t, tf } from "./i18n.js";
@@ -43,17 +46,44 @@
   let view = $state("chat");         // "chat" | "history" | "session"
   let historyList = $state([]);      // [{ id, title, updatedAt, msgCount }]
   let historyLoading = $state(false);
+  let clearConfirming = $state(false);
   let viewing = $state(null);        // { id, title, messages, updatedAt }
 
-  // 模型缓存（一次会话只取一次）
-  let modelCache = null;
+  let models = $state([]);
+  let selectedModel = $state(null);
+  let modelPreference = null;
+  let modelMenuOpen = $state(false);
+  let autonomyMenuOpen = $state(false);
+  let inputEl = $state(null);
+
+  const contextAvailable = $derived(!!app.drawer?.task || (app.tab === "docs" && !!app.activeDoc?.doc) || (app.tab === "assets" && !!app.assetPreview?.id));
+  const modelLabel = $derived(selectedModel?.name || selectedModel?.model || t("aiModel"));
+
   async function ensureModel() {
-    if (modelCache) return modelCache;
-    const models = await aiListModels();
-    modelCache = pickDefaultModel(models);
-    if (!modelCache) throw new Error(t("aiNoModel"));
-    return modelCache;
+    if (selectedModel) return selectedModel;
+    models = await aiListModels();
+    selectedModel = models.find((m) => m.configId === modelPreference?.configId && m.model === modelPreference?.model) ?? pickDefaultModel(models);
+    if (!selectedModel) throw new Error(t("aiNoModel"));
+    return selectedModel;
   }
+
+  function selectModel(model) {
+    selectedModel = model;
+    modelPreference = { configId: model.configId, model: model.model };
+    modelMenuOpen = false;
+    saveUiState("ai.model", modelPreference);
+  }
+
+  onMount(() => {
+    const openFromEditor = () => {
+      open = true;
+      unread = false;
+      attachContext();
+      ensureModel().catch(() => {});
+    };
+    window.addEventListener("dbx-pm:ai-open", openFromEditor);
+    return () => window.removeEventListener("dbx-pm:ai-open", openFromEditor);
+  });
 
   onMount(async () => {
     const pos = await loadUiState("ai.fabPos");
@@ -65,10 +95,22 @@
     if (a === "confirm" || a === "auto") autonomy = a;
     const r = await loadUiState("ai.maxRounds");
     if (typeof r === "number" && r >= 5 && r <= 100) maxRounds = r;
+    modelPreference = await loadUiState("ai.model");
+  });
+
+  $effect(() => {
+    input;
+    if (!inputEl) return;
+    queueMicrotask(() => {
+      if (!inputEl) return;
+      inputEl.style.height = "auto";
+      inputEl.style.height = `${Math.min(inputEl.scrollHeight, 120)}px`;
+    });
   });
 
   function setAutonomy(mode) {
     autonomy = mode;
+    autonomyMenuOpen = false;
     saveUiState("ai.autonomy", mode);
   }
 
@@ -112,7 +154,7 @@
 
   // ---------- 上下文：打开的任务/文档/资料默认带入 ----------
   async function attachContext() {
-    if (ctxItem || messages.length > 0) return;
+    if (ctxItem) return;
     try {
       if (app.drawer?.task) {
         const d = app.drawer;
@@ -165,6 +207,7 @@
         if (open) {
           unread = false;
           attachContext();
+          ensureModel().catch(() => {});
         }
       }
     }
@@ -174,9 +217,13 @@
 
   // 点击窗体/悬浮球以外 → 自动收起，后台继续干活
   function onWindowPointerDown(e) {
+    if (!e.target.closest(".ai-model-picker")) modelMenuOpen = false;
+    if (!e.target.closest(".ai-autonomy")) autonomyMenuOpen = false;
     if (!open) return;
     if (e.target.closest(".ai-panel") || e.target.closest(".ai-fab")) return;
     open = false;
+    modelMenuOpen = false;
+    autonomyMenuOpen = false;
   }
 
   function scrollBottom() {
@@ -209,6 +256,7 @@
   // ---------- 历史会话 ----------
   async function openHistory() {
     view = "history";
+    clearConfirming = false;
     historyLoading = true;
     try {
       const res = await rpc("ai/sessionList", { workspaceId: app.activeId });
@@ -250,7 +298,11 @@
   }
 
   async function clearHistory() {
-    if (!confirm(t("aiClearHistoryConfirm"))) return;
+    if (!clearConfirming) {
+      clearConfirming = true;
+      return;
+    }
+    clearConfirming = false;
     try { await rpc("ai/sessionClear", { workspaceId: app.activeId }); } catch { /* 忽略 */ }
     historyList = [];
     viewing = null;
@@ -363,30 +415,38 @@
   {#if open}
     <div class="ai-panel" style:right="{fabRight}px" style:bottom="{fabBottom + 56}px">
       <div class="ai-head">
-        <span class="ai-title">✨ {t("aiAssistant")}</span>
+        <span class="ai-title"><Icon name="sparkles" size={15} />{t("aiAssistant")}</span>
         <span class="ai-scope" title={t("aiScopeHint")}>{scopeLabel}</span>
-        <span class="ai-modes" title={t("aiModeHint")}>
-          <button class="mode" class:on={autonomy === "confirm"} onclick={() => setAutonomy("confirm")}>{t("aiAutonomyConfirm")}</button>
-          <button class="mode" class:on={autonomy === "auto"} onclick={() => setAutonomy("auto")}>{t("aiAutonomyAuto")}</button>
+        <span class="ai-head-actions">
+          {#if view === "chat"}
+            <IconButton icon="history" label={t("aiHistory")} onclick={openHistory} />
+            <IconButton icon="plus" label={t("aiClearChatHint")} onclick={clearChat} />
+          {:else}
+            <button class="new-chat" onclick={() => { view = "chat"; viewing = null; }}><Icon name="chevron-right" rotate={180} size={11} />{t("aiBack")}</button>
+          {/if}
+          <IconButton icon="close" label={t("close")} onclick={() => (open = false)} />
         </span>
-        {#if view === "chat"}
-          <button class="icon-btn" title={t("aiHistory")} onclick={openHistory}>🕘</button>
-          <button class="new-chat" title={t("aiClearChatHint")} onclick={clearChat}>＋ {t("aiClearChat")}</button>
-        {:else}
-          <button class="new-chat" onclick={() => { view = "chat"; viewing = null; }}>← {t("aiBack")}</button>
-        {/if}
-        <button class="icon-btn" title={t("cancel")} onclick={() => (open = false)}>×</button>
       </div>
 
       {#if view === "history"}
         <div class="ai-list">
           {#if historyLoading}
-            <div class="ai-empty">…</div>
+            <div class="ai-empty"><Loading inline delay={0} /></div>
           {:else if historyList.length === 0}
             <div class="ai-empty">{t("aiHistoryEmpty")}</div>
           {:else}
             <div class="his-toolbar">
-              <button class="his-clear" onclick={clearHistory}>{t("aiClearHistory")}</button>
+              {#if clearConfirming}
+                <div class="confirm-card clear-history-confirm">
+                  <div class="cc-label">{t("aiClearHistoryConfirm")}</div>
+                  <div class="cc-btns">
+                    <button class="cc-deny" onclick={() => (clearConfirming = false)}>{t("cancel")}</button>
+                    <button class="cc-allow" onclick={clearHistory}>{t("aiClearHistory")}</button>
+                  </div>
+                </div>
+              {:else}
+                <button class="his-clear" onclick={clearHistory}>{t("aiClearHistory")}</button>
+              {/if}
             </div>
           {/if}
           {#each historyList as s (s.id)}
@@ -395,7 +455,7 @@
                 <span class="his-title">{s.title}</span>
                 <span class="his-meta">{fmtTime(s.updatedAt)} · {tf("aiMsgCount", { n: s.msgCount })}</span>
               </button>
-              <button class="icon-btn" title={t("delete")} onclick={() => deleteSession(s.id)}>×</button>
+              <IconButton icon="trash" danger label={t("delete")} onclick={() => deleteSession(s.id)} />
             </div>
           {/each}
         </div>
@@ -441,28 +501,74 @@
             </div>
           {/if}
           {#if busy && !pendingConfirm}
-            <div class="msg thinking">{t("aiThinking")}</div>
+            <div class="msg thinking"><Loading inline delay={0} /></div>
           {/if}
         </div>
 
         <div class="ai-inputbar">
-          <div class="input-col">
-            {#if ctxItem}
-              <div class="ctx-chip" title={t("aiCtxHint")}>
-                <span class="ctx-icon">{ctxItem.kind === "task" ? "📋" : ctxItem.kind === "doc" ? "📄" : "🗂"}</span>
-                <span class="ctx-title">{ctxItem.title}</span>
-                <button class="ctx-x" title={t("aiCtxRemove")} onclick={() => (ctxItem = null)}>×</button>
+          <div class="input-card">
+            <div class="input-col">
+              {#if ctxItem}
+                <div class="ctx-chip" title={t("aiCtxHint")}>
+                  <span class="ctx-icon"><Icon name={ctxItem.kind === "task" ? "task" : ctxItem.kind === "doc" ? "doc" : "folder"} size={12} /></span>
+                  <span class="ctx-title">{ctxItem.title}</span>
+                  <button class="ctx-x" title={t("aiCtxRemove")} aria-label={t("aiCtxRemove")} onclick={() => (ctxItem = null)}><Icon name="close" size={10} /></button>
+                </div>
+              {/if}
+              <textarea
+                class="ai-textarea"
+                bind:this={inputEl}
+                rows="1"
+                placeholder={t("aiInputPlaceholder")}
+                bind:value={input}
+                onkeydown={onInputKeydown}
+              ></textarea>
+            </div>
+            <div class="input-actions">
+              <div class="input-tools">
+                <IconButton icon="plus" label={t("aiCtxAdd")} disabled={!contextAvailable || !!ctxItem} onclick={attachContext} />
+                <div class="ai-autonomy">
+                  <button
+                    class="input-tool autonomy-trigger"
+                    title={t("aiModeHint")}
+                    aria-expanded={autonomyMenuOpen}
+                    onclick={() => { autonomyMenuOpen = !autonomyMenuOpen; modelMenuOpen = false; }}
+                  ><Icon name="shield" size={14} /><span>{t(autonomy === "confirm" ? "aiAutonomyConfirm" : "aiAutonomyAuto")}</span><Icon name="chevron-down" size={11} /></button>
+                  {#if autonomyMenuOpen}
+                    <div class="input-menu autonomy-menu" role="menu">
+                      <button role="menuitem" onclick={() => setAutonomy("confirm")}><span>{t("aiAutonomyConfirm")}</span>{#if autonomy === "confirm"}<Icon name="check" size={13} />{/if}</button>
+                      <button role="menuitem" onclick={() => setAutonomy("auto")}><span>{t("aiAutonomyAuto")}</span>{#if autonomy === "auto"}<Icon name="check" size={13} />{/if}</button>
+                    </div>
+                  {/if}
+                </div>
               </div>
-            {/if}
-            <textarea
-              class="ai-textarea"
-              rows="2"
-              placeholder={t("aiInputPlaceholder")}
-              bind:value={input}
-              onkeydown={onInputKeydown}
-            ></textarea>
+              <div class="input-tools right">
+                <div class="ai-model-picker">
+                  <button
+                    class="input-tool model-trigger"
+                    title={t("aiModel")}
+                    aria-expanded={modelMenuOpen}
+                    onclick={() => { modelMenuOpen = !modelMenuOpen; autonomyMenuOpen = false; if (modelMenuOpen) ensureModel().catch(() => {}); }}
+                  ><span>{modelLabel}</span><Icon name="chevron-down" size={11} /></button>
+                  {#if modelMenuOpen}
+                    <div class="input-menu model-menu" role="menu">
+                      {#if models.length === 0}
+                        <div class="model-empty">{t("aiNoModel")}</div>
+                      {:else}
+                        {#each models as model (`${model.configId}:${model.model}`)}
+                          <button role="menuitem" onclick={() => selectModel(model)}>
+                            <span><strong>{model.name || model.model}</strong>{#if model.name && model.name !== model.model}<small>{model.model}</small>{/if}</span>
+                            {#if selectedModel?.configId === model.configId && selectedModel?.model === model.model}<Icon name="check" size={13} />{/if}
+                          </button>
+                        {/each}
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+                <button class="ai-send" disabled={busy || !input.trim()} aria-busy={busy} aria-label={t("aiSend")} title={t("aiSend")} onclick={send}><Icon name="send-up" size={17} /></button>
+              </div>
+            </div>
           </div>
-          <button class="ai-send" disabled={busy || !input.trim()} onclick={send}>{t("aiSend")}</button>
         </div>
       {/if}
     </div>
@@ -502,11 +608,11 @@
 
   .ai-panel {
     position: fixed; z-index: 499;
-    width: min(420px, calc(100vw - 24px)); height: min(560px, calc(100vh - 100px));
+    width: min(440px, calc(100vw - 24px)); height: min(600px, calc(100vh - 100px));
     display: flex; flex-direction: column;
     background: var(--color-background, #fff);
     border: 1px solid var(--color-border, #e4e4e7);
-    border-radius: var(--radius-lg, 12px);
+    border-radius: 16px;
     box-shadow: 0 16px 48px rgba(0, 0, 0, 0.22);
     overflow: hidden;
   }
@@ -516,49 +622,36 @@
     border-bottom: 1px solid var(--color-border, #e4e4e7);
     background: var(--color-muted, #fafafa);
   }
-  .ai-title { font-size: 13px; font-weight: 600; }
+  .ai-title { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 600; }
   .ai-scope {
     font-size: 10px; padding: 1px 7px; border-radius: 8px; flex: none;
     background: color-mix(in srgb, var(--color-primary, #2563eb) 10%, transparent);
     color: var(--color-primary, #2563eb);
   }
-  .ai-modes {
-    margin-left: auto; display: inline-flex;
-    border: 1px solid var(--color-border, #d4d4d8); border-radius: 10px; overflow: hidden;
-  }
-  .mode {
-    border: none; background: none; cursor: pointer;
-    font-size: 11px; padding: 3px 8px; color: inherit; opacity: 0.6;
-  }
-  .mode.on {
-    background: color-mix(in srgb, var(--color-primary, #2563eb) 14%, transparent);
-    opacity: 1; font-weight: 600;
-  }
-  .icon-btn {
-    border: none; background: none; cursor: pointer;
-    opacity: 0.5; padding: 1px 5px; border-radius: 4px; line-height: 1; font-size: 13px;
-  }
-  .icon-btn:hover { opacity: 1; background: var(--color-border, #e4e4e7); }
+  .ai-head-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; }
   .new-chat {
+    display: inline-flex; align-items: center; gap: 3px;
     border: 1px solid var(--color-border, #d4d4d8); background: none; cursor: pointer;
     font-size: 11px; padding: 3px 8px; border-radius: 10px; color: inherit; opacity: 0.75;
     white-space: nowrap;
   }
   .new-chat:hover { border-color: var(--color-primary, #2563eb); opacity: 1; }
 
-  .ai-list { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .ai-list { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
   .ai-empty { text-align: center; opacity: 0.45; font-size: 12px; padding: 40px 16px; }
   .msg { max-width: 88%; padding: 7px 10px; border-radius: 10px; font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
   .msg.user {
     align-self: flex-end;
-    background: var(--color-primary, #2563eb);
-    color: var(--color-primary-foreground, #fff);
-    border-bottom-right-radius: 3px;
+    background: color-mix(in srgb, var(--color-primary, #2563eb) 10%, transparent);
+    color: inherit;
+    border-bottom-right-radius: 4px;
   }
   .msg.ai {
-    align-self: flex-start;
-    background: var(--color-muted, #f4f4f5);
-    border-bottom-left-radius: 3px;
+    align-self: stretch;
+    max-width: 100%;
+    padding: 4px 2px;
+    background: none;
+    border-radius: 0;
   }
   .msg.tool {
     align-self: flex-start; max-width: 100%;
@@ -618,20 +711,27 @@
   .his-meta { font-size: 11px; opacity: 0.5; }
   .his-session-title { font-size: 12px; font-weight: 600; opacity: 0.6; padding: 2px 4px; }
   .his-toolbar { display: flex; justify-content: flex-end; }
+  .clear-history-confirm { width: 100%; }
   .his-clear {
     border: none; background: none; cursor: pointer;
     font-size: 11px; opacity: 0.5; padding: 2px 6px; border-radius: 6px;
   }
   .his-clear:hover { opacity: 1; color: #dc2626; background: color-mix(in srgb, #dc2626 8%, transparent); }
-  .ai-send.continue { flex: 1; }
+  .ai-send.continue { flex: 1; width: auto; border-radius: var(--radius-md, 8px); }
 
-  /* 上下文 chip */
-  .input-col { flex: 1; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .ai-inputbar { display: flex; gap: 8px; align-items: flex-end; padding: 8px 12px 12px; }
+  .input-card {
+    width: 100%; padding: 9px 10px 7px;
+    border: 1px solid var(--color-border, #d4d4d8); border-radius: 14px;
+    background: var(--color-background, #fff);
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.05);
+  }
+  .input-card:focus-within { border-color: color-mix(in srgb, var(--color-primary, #2563eb) 55%, transparent); }
+  .input-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .ctx-chip {
     display: inline-flex; align-items: center; gap: 4px; align-self: flex-start;
-    max-width: 100%;
-    font-size: 11px; padding: 2px 6px;
-    border: 1px solid color-mix(in srgb, var(--color-primary, #2563eb) 35%, transparent);
+    max-width: 100%; font-size: 11px; padding: 3px 7px;
+    border: 1px solid color-mix(in srgb, var(--color-primary, #2563eb) 30%, transparent);
     background: color-mix(in srgb, var(--color-primary, #2563eb) 7%, transparent);
     border-radius: 8px;
   }
@@ -642,24 +742,49 @@
     padding: 0 2px; line-height: 1; font-size: 12px; flex: none;
   }
   .ctx-x:hover { opacity: 1; }
-
-  .ai-inputbar {
-    display: flex; gap: 8px; align-items: flex-end;
-    padding: 8px 10px; border-top: 1px solid var(--color-border, #e4e4e7);
-  }
   .ai-textarea {
-    flex: 1; width: 100%; resize: none; font: inherit; font-size: 12.5px;
-    padding: 6px 8px; max-height: 120px;
-    border: 1px solid var(--color-border, #d4d4d8);
-    border-radius: var(--radius-md, 8px);
-    background: var(--color-background, #fff); color: inherit;
-    outline: none;
+    display: block; width: 100%; min-height: 26px; max-height: 120px; resize: none;
+    padding: 2px; border: none; outline: none; overflow-y: auto;
+    font: inherit; font-size: 13px; line-height: 1.55;
+    background: transparent; color: inherit;
   }
-  .ai-textarea:focus { border-color: var(--color-primary, #2563eb); }
+  .input-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 6px; }
+  .input-tools { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .input-tools.right { justify-content: flex-end; }
+  .input-tool {
+    display: inline-flex; align-items: center; gap: 4px; height: 28px; min-width: 0;
+    padding: 0 6px; border: none; border-radius: 7px; background: none; color: inherit;
+    cursor: pointer; font: inherit; font-size: 11.5px; opacity: 0.72;
+  }
+  .input-tool:hover, .input-tool[aria-expanded=true] { opacity: 1; background: color-mix(in srgb, var(--color-primary, #2563eb) 9%, transparent); }
+  .ai-autonomy, .ai-model-picker { position: relative; min-width: 0; }
+  .model-trigger { max-width: 150px; }
+  .model-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .input-menu {
+    position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 30;
+    min-width: 148px; padding: 5px;
+    border: 1px solid var(--color-border, #e4e4e7); border-radius: 10px;
+    background: var(--color-background, #fff); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.16);
+  }
+  .input-menu button {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    width: 100%; padding: 7px 9px; border: none; border-radius: 6px;
+    background: none; color: inherit; cursor: pointer; text-align: left; font: inherit; font-size: 12px;
+  }
+  .input-menu button:hover { background: color-mix(in srgb, var(--color-primary, #2563eb) 9%, transparent); }
+  .input-menu button > span { min-width: 0; }
+  .input-menu strong, .input-menu small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .input-menu strong { font-size: 12px; font-weight: 500; }
+  .input-menu small { margin-top: 2px; font-size: 10px; opacity: 0.5; }
+  .model-menu { left: auto; right: 0; width: 220px; max-height: 220px; overflow-y: auto; }
+  .model-empty { max-width: 210px; padding: 8px; font-size: 11px; line-height: 1.5; opacity: 0.6; }
   .ai-send {
-    border: none; cursor: pointer; font: inherit; font-size: 12px;
-    background: var(--color-primary, #2563eb); color: var(--color-primary-foreground, #fff);
-    padding: 7px 14px; border-radius: var(--radius-md, 8px);
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+    width: 32px; height: 32px; padding: 0; border: none; border-radius: 50%;
+    cursor: pointer; font: inherit; font-size: 12px;
+    background: var(--color-foreground, #18181b); color: var(--color-background, #fff);
+    transition: transform 120ms, opacity 120ms;
   }
-  .ai-send:disabled { opacity: 0.5; cursor: default; }
+  .ai-send:hover:not(:disabled) { transform: translateY(-1px); }
+  .ai-send:disabled { opacity: 0.28; cursor: default; }
 </style>

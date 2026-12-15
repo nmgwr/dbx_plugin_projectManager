@@ -1,8 +1,14 @@
+<script module>
+  const statsCache = new Map();
+</script>
+
 <script>
   // 概览页签（M5）：工作空间健康度速览。
   import { rpc } from "./bridge.js";
   import { app, openTaskBoard, setTab } from "./store.svelte.js";
   import { t, tf } from "./i18n.js";
+  import Icon from "./Icon.svelte";
+  import Loading from "./Loading.svelte";
 
   let stats = $state(null);
   let loading = $state(true);
@@ -11,15 +17,17 @@
 
   async function loadStats(workspaceId) {
     const seq = ++requestSeq;
-    stats = null;
+    const cached = statsCache.get(workspaceId) ?? null;
+    stats = cached;
     loadError = false;
-    loading = !!workspaceId;
+    loading = !!workspaceId && !cached;
     if (!workspaceId) return;
     try {
       const result = await rpc("stats/workspace", { workspaceId });
+      statsCache.set(workspaceId, result);
       if (seq === requestSeq && app.activeId === workspaceId) stats = result;
     } catch {
-      if (seq === requestSeq) loadError = true;
+      if (seq === requestSeq && !stats) loadError = true;
     } finally {
       if (seq === requestSeq) loading = false;
     }
@@ -48,7 +56,7 @@
 
 <div class="overview">
   {#if loading}
-    <div class="center"><div class="spinner"></div></div>
+    <div class="center"><Loading /></div>
   {:else if loadError}
     <div class="center">
       <span>{t("loadFailed")}</span>
@@ -57,10 +65,12 @@
   {:else if stats}
     <div class="cards">
       <div class="card clickable" role="button" tabindex="0" onclick={() => setTab("board")} onkeydown={(e) => e.key === "Enter" && setTab("board")}>
+        <span class="card-icon"><Icon name="board" size={19} /></span>
         <div class="num">{stats.taskTotal}</div>
         <div class="label">{t("taskTotalLabel")}</div>
       </div>
       <div class="card clickable" role="button" tabindex="0" onclick={() => setTab("board")} onkeydown={(e) => e.key === "Enter" && setTab("board")}>
+        <span class="card-icon"><Icon name="check" size={19} /></span>
         <div class="num">{doneRate === null ? "—" : doneRate + "%"}</div>
         <div class="label">{t("doneRate")}</div>
         {#if doneRate !== null}
@@ -68,6 +78,7 @@
         {/if}
       </div>
       <div class="card clickable" role="button" tabindex="0" onclick={() => setTab("board")} onkeydown={(e) => e.key === "Enter" && setTab("board")}>
+        <span class="card-icon"><Icon name="task" size={19} /></span>
         <div class="num">{stats.subtaskDone}/{stats.subtaskTotal}</div>
         <div class="label">{t("subtasks")}</div>
         {#if subRate !== null}
@@ -75,18 +86,22 @@
         {/if}
       </div>
       <div class="card clickable" role="button" tabindex="0" onclick={() => setTab("board")} onkeydown={(e) => e.key === "Enter" && setTab("board")}>
+        <span class="card-icon warn"><Icon name="warning" size={19} /></span>
         <div class="num" class:warn={stats.overdue.length > 0}>{stats.overdue.length}</div>
         <div class="label">{t("overdue")}</div>
       </div>
       <div class="card clickable" role="button" tabindex="0" onclick={() => setTab("docs")} onkeydown={(e) => e.key === "Enter" && setTab("docs")}>
+        <span class="card-icon"><Icon name="doc" size={19} /></span>
         <div class="num">{stats.docCount}</div>
         <div class="label">{t("tabDocs")}</div>
       </div>
       <div class="card clickable" role="button" tabindex="0" onclick={() => setTab("assets")} onkeydown={(e) => e.key === "Enter" && setTab("assets")}>
+        <span class="card-icon"><Icon name="folder" size={19} /></span>
         <div class="num">{stats.assetCount}</div>
         <div class="label">{t("tabAssets")}</div>
       </div>
       <div class="card clickable" role="button" tabindex="0" onclick={() => setTab("board")} onkeydown={(e) => e.key === "Enter" && setTab("board")}>
+        <span class="card-icon"><Icon name="comment" size={19} /></span>
         <div class="num">{stats.commentCount}</div>
         <div class="label">{t("comments")}</div>
       </div>
@@ -133,7 +148,7 @@
             {#each stats.overdue as task (task.id)}
               <li class="task-row" role="button" tabindex="0" onclick={() => openTaskBoard(task.id)} onkeydown={(e) => e.key === "Enter" && openTaskBoard(task.id)}>
                 <span class="t-title">{task.title}</span>
-                <span class="t-due warn">⚠ {task.dueDate.slice(5)}</span>
+                <span class="t-due warn"><Icon name="warning" size={12} />{task.dueDate.slice(5)}</span>
               </li>
             {/each}
           </ul>
@@ -151,16 +166,12 @@
     border-radius: var(--radius-md, 6px); padding: 4px 12px; cursor: pointer;
   }
   .retry:hover { border-color: var(--color-primary, #2563eb); }
-  .spinner {
-    width: 22px; height: 22px; border-radius: 50%;
-    border: 2px solid var(--color-border, #d4d4d8);
-    border-top-color: var(--color-primary, #2563eb);
-    animation: spin 0.8s linear infinite;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
+  .card-icon { position: absolute; top: 12px; right: 12px; color: var(--color-primary, #2563eb); opacity: 0.55; }
+  .card-icon.warn { color: #d97706; }
 
   .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; margin-bottom: 14px; }
   .card {
+    position: relative;
     padding: 12px;
     border: 1px solid var(--color-border, #e4e4e7);
     border-radius: var(--radius-lg, 10px);
@@ -204,7 +215,7 @@
   }
   .task-row:hover { background: color-mix(in srgb, var(--color-primary, #2563eb) 8%, transparent); }
   .t-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .t-due { font-size: 11px; opacity: 0.7; white-space: nowrap; }
+  .t-due { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; opacity: 0.7; white-space: nowrap; }
   .t-due.today { color: #d97706; font-weight: 600; }
   .t-due.warn { color: #dc2626; font-weight: 600; }
 </style>

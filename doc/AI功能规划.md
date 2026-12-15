@@ -5,7 +5,7 @@
 
 ## 0. 实装总结（当前状态）
 
-**已上线**：右下角悬浮 AI 助手（拖拽/开合/外部点击收起/三态图标）；单会话多轮 Agent（`host.ai.generateText` 连调，读工具 search/list/get/read_asset 自主调用，写工具 ai/createTask、ai/createDoc、ai/addLink 按「需我确认/完全自动」门禁）；确定性全文检索（n-gram + 同义词组 + 正文提取）；Markdown 渲染回答；轮次上限默认 50 设置可调；运行日志 logs/ 落盘。
+**已上线**：右下角悬浮 AI 助手（拖拽/开合/外部点击收起/三态图标）；主流底部输入卡片（上下文附加/移除、权限下拉、真实模型选择、自动增高与圆形发送按钮）；单会话多轮 Agent（`host.ai.generateText` 连调，读工具 search/list/get/read_asset 自主调用，写工具 ai/createTask、ai/createDoc、ai/addLink 按「需我确认/完全自动」门禁）；确定性全文检索（n-gram + 同义词组 + 正文提取）；Markdown 渲染回答；轮次上限默认 50 设置可调；运行日志 logs/ 落盘。
 
 **AI-1.5（2026-12-10 实装）栏目化与会话管理**：
 

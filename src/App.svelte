@@ -1,8 +1,12 @@
 <script>
   import { onMount } from "svelte";
   import { bridgeReady } from "./lib/bridge.js";
-  import { app, activeWorkspace, init, selectWorkspace, setTab } from "./lib/store.svelte.js";
-  import { t } from "./lib/i18n.js";
+  import { app, activeWorkspace, init, selectWorkspace, setTab, showToast } from "./lib/store.svelte.js";
+  import { t, tf } from "./lib/i18n.js";
+  import Icon from "./lib/Icon.svelte";
+  import IconButton from "./lib/IconButton.svelte";
+  import Loading from "./lib/Loading.svelte";
+  import Toast from "./lib/Toast.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
   import Board from "./lib/Board.svelte";
   import DocsTab from "./lib/DocsTab.svelte";
@@ -16,6 +20,23 @@
   let settingsOpen = $state(false);
 
   const ws = $derived(activeWorkspace());
+
+  onMount(() => {
+    const onRejection = (event) => {
+      const error = event.reason;
+      showToast(tf("operationFailed", { message: String(error?.message ?? error) }), "error");
+      event.preventDefault();
+    };
+    const onError = (event) => {
+      showToast(tf("operationFailed", { message: String(event.error?.message ?? event.message) }), "error");
+    };
+    window.addEventListener("unhandledrejection", onRejection);
+    window.addEventListener("error", onError);
+    return () => {
+      window.removeEventListener("unhandledrejection", onRejection);
+      window.removeEventListener("error", onError);
+    };
+  });
 
   onMount(async () => {
     try {
@@ -38,10 +59,10 @@
   }
 
   const tabs = $derived([
-    { id: "overview", label: t("tabOverview"), enabled: true },
-    { id: "board", label: t("tabBoard"), enabled: true },
-    { id: "docs", label: t("tabDocs"), enabled: true },
-    { id: "assets", label: t("tabAssets"), enabled: true },
+    { id: "overview", label: t("tabOverview"), icon: "overview", enabled: true },
+    { id: "board", label: t("tabBoard"), icon: "board", enabled: true },
+    { id: "docs", label: t("tabDocs"), icon: "doc", enabled: true },
+    { id: "assets", label: t("tabAssets"), icon: "folder", enabled: true },
   ]);
 
   const tabComponents = {
@@ -61,7 +82,7 @@
     </div>
   </div>
 {:else if !ready || app.loading}
-  <div class="center"><div class="spinner"></div></div>
+  <div class="center"><Loading /></div>
 {:else}
   <div class="layout">
     <Sidebar onselect={selectWorkspace} />
@@ -78,10 +99,10 @@
                 disabled={!item.enabled}
                 title={item.enabled ? "" : t("comingSoon")}
                 onclick={() => item.enabled && setTab(item.id)}
-              >{item.label}</button>
+              ><Icon name={item.icon} size={15} />{item.label}</button>
             {/each}
           </nav>
-          <button class="settings-btn" title={t("settings")} onclick={() => (settingsOpen = true)}>⚙</button>
+          <div class="settings-slot"><IconButton icon="settings" label={t("settings")} onclick={() => (settingsOpen = true)} /></div>
         </header>
         <svelte:boundary>
           {@const Component = tabComponents[app.tab] ?? Board}
@@ -102,6 +123,8 @@
     </main>
   </div>
 {/if}
+
+<Toast />
 
 {#if settingsOpen}
   <SettingsModal onclose={() => (settingsOpen = false)} />
@@ -126,13 +149,6 @@
   .fatal .detail { opacity: 0.6; font-size: 12px; word-break: break-all; }
   .empty-hint { opacity: 0.55; }
 
-  .spinner {
-    width: 22px; height: 22px; border-radius: 50%;
-    border: 2px solid var(--color-border, #d4d4d8);
-    border-top-color: var(--color-primary, #2563eb);
-    animation: spin 0.8s linear infinite;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
 
   .btn {
     border: 1px solid var(--color-border, #d4d4d8);
@@ -149,23 +165,25 @@
   .btn:hover { filter: brightness(0.97); }
 
   .topbar {
-    display: flex; align-items: center; gap: 10px;
+    display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
     padding: 10px 16px 0;
   }
   .dot { width: 10px; height: 10px; border-radius: 3px; flex: none; }
-  .ws-name { font-size: 15px; font-weight: 600; margin: 0; }
+  .ws-name { min-width: 0; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; margin: 0; }
+  @media (max-width: 700px) {
+    .topbar { gap: 6px; }
+    .ws-name { max-width: 150px; }
+    .tabs { order: 3; flex-basis: 100%; margin-left: 0; overflow-x: auto; padding-bottom: 5px; }
+    .tab { flex: none; }
+  }
   .tabs { display: flex; gap: 2px; margin-left: 12px; }
   .tab {
+    display: inline-flex; align-items: center; gap: 6px;
     border: none; background: none; padding: 6px 10px;
     border-radius: var(--radius-md, 6px);
     cursor: pointer; opacity: 0.75;
   }
   .tab.active { background: color-mix(in srgb, var(--color-primary, #2563eb) 12%, transparent); opacity: 1; font-weight: 600; }
   .tab:disabled { cursor: default; opacity: 0.35; }
-  .settings-btn {
-    margin-left: auto; border: none; background: none; cursor: pointer;
-    font-size: 14px; padding: 4px 8px; border-radius: var(--radius-md, 6px);
-    opacity: 0.6;
-  }
-  .settings-btn:hover { opacity: 1; background: color-mix(in srgb, var(--color-primary, #2563eb) 10%, transparent); }
+  .settings-slot { margin-left: auto; }
 </style>
