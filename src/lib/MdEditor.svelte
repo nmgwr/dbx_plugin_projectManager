@@ -47,6 +47,15 @@
   let pendingText = null;
   let lastEmitted = value;
 
+  export function flush() {
+    clearTimeout(debounceTimer);
+    if (pendingText === null) return;
+    const text = pendingText;
+    pendingText = null;
+    lastEmitted = text;
+    onchange?.(text);
+  }
+
   const visibleTools = $derived(customTools ?? defaultTools);
 
   onMount(() => {
@@ -129,8 +138,7 @@
     });
 
     return () => {
-      clearTimeout(debounceTimer);
-      if (pendingText !== null) onchange?.(pendingText);
+      flush();
       view?.destroy();
     };
   });

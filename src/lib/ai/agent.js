@@ -23,7 +23,7 @@ export async function flushAILogs() {
   }
 }
 
-const READ_TOOLS = ["search", "list_tasks", "list_docs", "list_assets", "get_task", "get_doc", "read_asset"];
+const READ_TOOLS = ["get_current_time", "search", "list_tasks", "list_docs", "list_assets", "get_task", "get_doc", "read_asset"];
 const WRITE_TOOLS = ["create_task", "create_doc", "link"];
 export function isWriteTool(tool) { return WRITE_TOOLS.includes(tool); }
 
@@ -37,15 +37,16 @@ export function scopeOfTab(tab) {
 }
 
 const SCOPE_TOOLS = {
-  all: ["search", "list_tasks", "list_docs", "list_assets", "get_task", "get_doc", "read_asset", "create_task", "create_doc", "link"],
+  all: ["get_current_time", "search", "list_tasks", "list_docs", "list_assets", "get_task", "get_doc", "read_asset", "create_task", "create_doc", "link"],
   // 任务栏目可以基于任务新建文档并自动关联，其余写权限不收
-  tasks: ["search", "list_tasks", "list_docs", "list_assets", "get_task", "get_doc", "read_asset", "create_task", "create_doc", "link"],
-  docs: ["search", "list_docs", "get_doc", "create_doc"],
-  assets: ["search", "list_assets", "read_asset"],
+  tasks: ["get_current_time", "search", "list_tasks", "list_docs", "list_assets", "get_task", "get_doc", "read_asset", "create_task", "create_doc", "link"],
+  docs: ["get_current_time", "search", "list_docs", "get_doc", "create_doc"],
+  assets: ["get_current_time", "search", "list_assets", "read_asset"],
 };
 export function toolsOfScope(scope) { return SCOPE_TOOLS[scope] ?? SCOPE_TOOLS.all; }
 
 const TOOL_DESCS = {
+  get_current_time: "- get_current_time {} —— 获取用户本机真实当前日期、时间、星期和时区（所有栏目可用；计算相对日期时使用）",
   search: "- search {keywords: string[]} —— 全文检索（含正文片段，最常用）",
   list_tasks: "- list_tasks {} —— 任务清单：标题/所属列/优先级/起止日期/负责人/标签/子任务进度",
   list_docs: "- list_docs {} —— 文档清单（标题+id）",
@@ -67,9 +68,27 @@ const SCOPE_RULES = {
 
 // ---------- 系统提示词 ----------
 
-export function buildSystemPrompt(wsName, scope = "all", contextText = "") {
+export function getCurrentTimeInfo(now = new Date()) {
+  const pad = (n) => String(n).padStart(2, "0");
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  const weekday = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"][now.getDay()];
+  const offsetMinutes = -now.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absOffset = Math.abs(offsetMinutes);
+  const utcOffset = `UTC${sign}${pad(Math.floor(absOffset / 60))}:${pad(absOffset % 60)}`;
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "本机时区";
+  return { date, time, weekday, utcOffset, timeZone, unix: Math.floor(now.getTime() / 1000) };
+}
+
+export function buildSystemPrompt(wsName, scope = "all", contextText = "", customPrompt = "") {
+  const now = getCurrentTimeInfo();
   const lines = [
     `你是「轻量项目管理」插件里的工作空间 Agent，工作空间：${wsName}。你可以自主多轮调用工具完成任务。`,
+    "",
+    "【系统当前时间】",
+    `本机日期：${now.date}（${now.weekday}）；本机时间：${now.time}；时区：${now.timeZone}（${now.utcOffset}）。`,
+    "这是用户本机的真实系统时间。今天、昨天、前天、本周等相对日期必须以此计算；用户未指定日期时，当天就是上述本机日期。不得根据文档内容或历史回答推断当前日期，需要重新确认时调用 get_current_time。",
     "",
     "【输出协议】每一轮你只输出一个 JSON 动作，不要输出任何多余文字：",
     '1) 调用工具：{"action":"tool","tool":"工具名","args":{...},"note":"给用户的一句话说明（中文）"}',
@@ -88,6 +107,9 @@ export function buildSystemPrompt(wsName, scope = "all", contextText = "") {
   ];
   if (contextText) {
     lines.push("", "【当前打开的内容】用户正在查看以下内容，与此相关的问题优先基于它回答：", contextText);
+  }
+  if (customPrompt) {
+    lines.push("", "【自定义指令】用户为本会话选择了一条预设指令，整个会话都要遵循其中的要求：", customPrompt);
   }
   return lines.join("\n");
 }
@@ -199,6 +221,17 @@ export async function execTool(tool, args, ctx) {
   if (!toolsOfScope(scope).includes(tool)) return scopeDenied(scope, tool);
   try {
     switch (tool) {
+      case "get_current_time": {
+        const now = getCurrentTimeInfo();
+        const result = [
+          `当前系统日期：${now.date}（${now.weekday}）`,
+          `当前系统时间：${now.time}`,
+          `时区：${now.timeZone}（${now.utcOffset}）`,
+          `Unix 时间戳（秒）：${now.unix}`,
+          "计算今天、昨天、前天等相对日期时，以当前系统日期为准。",
+        ].join("\n");
+        return { ok: true, summary: `🕒 获取系统时间 ${now.date} ${now.time}`, result };
+      }
       case "search": {
         const keywords = Array.isArray(args.keywords) ? args.keywords.map(String) : [String(args.keywords ?? "")];
         const res = await rpc("ai/search", { workspaceId: wsId, keywords: keywords.filter(Boolean), scope });

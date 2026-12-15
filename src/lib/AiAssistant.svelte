@@ -46,32 +46,37 @@
   let view = $state("chat");         // "chat" | "history" | "session"
   let historyList = $state([]);      // [{ id, title, updatedAt, msgCount }]
   let historyLoading = $state(false);
+  let historyRequestSeq = 0;
+  let sessionRequestSeq = 0;
   let clearConfirming = $state(false);
   let viewing = $state(null);        // { id, title, messages, updatedAt }
 
   let models = $state([]);
   let selectedModel = $state(null);
-  let modelPreference = null;
-  let modelMenuOpen = $state(false);
   let autonomyMenuOpen = $state(false);
   let inputEl = $state(null);
 
-  const contextAvailable = $derived(!!app.drawer?.task || (app.tab === "docs" && !!app.activeDoc?.doc) || (app.tab === "assets" && !!app.assetPreview?.id));
+  // ---------- 自定义指令（设置里维护，面板中单选带入系统提示词） ----------
+  let instructions = $state([]);   // [{ id, name, prompt }]
+  let activeInstId = $state(null);
+  let instMenuOpen = $state(false);
+  const activeInst = $derived(instructions.find((x) => x.id === activeInstId) ?? null);
+
+  // 模型由 DBX 的模型配置决定，这里只展示当前生效的模型，不提供选择
   const modelLabel = $derived(selectedModel?.name || selectedModel?.model || t("aiModel"));
 
   async function ensureModel() {
     if (selectedModel) return selectedModel;
     models = await aiListModels();
-    selectedModel = models.find((m) => m.configId === modelPreference?.configId && m.model === modelPreference?.model) ?? pickDefaultModel(models);
+    selectedModel = pickDefaultModel(models);
     if (!selectedModel) throw new Error(t("aiNoModel"));
     return selectedModel;
   }
 
-  function selectModel(model) {
-    selectedModel = model;
-    modelPreference = { configId: model.configId, model: model.model };
-    modelMenuOpen = false;
-    saveUiState("ai.model", modelPreference);
+  function selectInstruction(id) {
+    activeInstId = id;
+    instMenuOpen = false;
+    saveUiState("ai.instructionId", id);
   }
 
   onMount(() => {
@@ -81,8 +86,18 @@
       attachContext();
       ensureModel().catch(() => {});
     };
+    const onInstructionsChanged = (event) => {
+      const list = event.detail;
+      if (!Array.isArray(list)) return;
+      instructions = list.filter((x) => x && x.id && x.name);
+      if (activeInstId && !instructions.some((x) => x.id === activeInstId)) selectInstruction(null);
+    };
     window.addEventListener("dbx-pm:ai-open", openFromEditor);
-    return () => window.removeEventListener("dbx-pm:ai-open", openFromEditor);
+    window.addEventListener("dbx-pm:ai-instructions-changed", onInstructionsChanged);
+    return () => {
+      window.removeEventListener("dbx-pm:ai-open", openFromEditor);
+      window.removeEventListener("dbx-pm:ai-instructions-changed", onInstructionsChanged);
+    };
   });
 
   onMount(async () => {
@@ -95,7 +110,10 @@
     if (a === "confirm" || a === "auto") autonomy = a;
     const r = await loadUiState("ai.maxRounds");
     if (typeof r === "number" && r >= 5 && r <= 100) maxRounds = r;
-    modelPreference = await loadUiState("ai.model");
+    const list = await loadUiState("ai.instructions");
+    if (Array.isArray(list)) instructions = list.filter((x) => x && x.id && x.name);
+    const instId = await loadUiState("ai.instructionId");
+    if (typeof instId === "string" && instructions.some((x) => x.id === instId)) activeInstId = instId;
   });
 
   $effect(() => {
@@ -127,6 +145,17 @@
     if (!prev || prev.sig === cur.sig) return;
     untrack(() => {
       if (messages.length > 0 && !busy && !unread) archiveSession(prev.wsId);
+      if (prev.wsId !== cur.wsId) {
+        historyRequestSeq++;
+        sessionRequestSeq++;
+        view = "chat";
+        viewing = null;
+        historyList = [];
+        historyLoading = false;
+        clearConfirming = false;
+        instMenuOpen = false;
+        autonomyMenuOpen = false;
+      }
       // 上下文对象是"上个焦点"的，焦点变了就换掉
       ctxItem = null;
     });
@@ -217,12 +246,12 @@
 
   // 点击窗体/悬浮球以外 → 自动收起，后台继续干活
   function onWindowPointerDown(e) {
-    if (!e.target.closest(".ai-model-picker")) modelMenuOpen = false;
+    if (!e.target.closest(".ai-inst")) instMenuOpen = false;
     if (!e.target.closest(".ai-autonomy")) autonomyMenuOpen = false;
     if (!open) return;
     if (e.target.closest(".ai-panel") || e.target.closest(".ai-fab")) return;
     open = false;
-    modelMenuOpen = false;
+    instMenuOpen = false;
     autonomyMenuOpen = false;
   }
 
@@ -255,22 +284,27 @@
 
   // ---------- 历史会话 ----------
   async function openHistory() {
+    const wsId = app.activeId;
+    const seq = ++historyRequestSeq;
     view = "history";
     clearConfirming = false;
     historyLoading = true;
     try {
-      const res = await rpc("ai/sessionList", { workspaceId: app.activeId });
-      historyList = res.sessions ?? [];
+      const res = await rpc("ai/sessionList", { workspaceId: wsId });
+      if (seq === historyRequestSeq && app.activeId === wsId) historyList = res.sessions ?? [];
     } catch {
-      historyList = [];
+      if (seq === historyRequestSeq && app.activeId === wsId) historyList = [];
     } finally {
-      historyLoading = false;
+      if (seq === historyRequestSeq) historyLoading = false;
     }
   }
 
   async function openSession(id) {
+    const wsId = app.activeId;
+    const seq = ++sessionRequestSeq;
     try {
       const res = await rpc("ai/sessionGet", { id });
+      if (seq !== sessionRequestSeq || app.activeId !== wsId) return;
       viewing = res.session;
       view = "session";
     } catch {
@@ -281,7 +315,9 @@
   async function continueSession() {
     const s = viewing;
     if (!s) return;
-    if (messages.length > 0 && !busy) await archiveSession(app.activeId);
+    const wsId = app.activeId;
+    if (messages.length > 0 && !busy) await archiveSession(wsId);
+    if (app.activeId !== wsId) return;
     messages = Array.isArray(s.messages) ? s.messages : [];
     viewing = null;
     view = "chat";
@@ -292,7 +328,9 @@
   }
 
   async function deleteSession(id) {
+    const wsId = app.activeId;
     try { await rpc("ai/sessionDelete", { id }); } catch { /* 忽略 */ }
+    if (app.activeId !== wsId) return;
     historyList = historyList.filter((s) => s.id !== id);
     if (viewing?.id === id) { viewing = null; view = "history"; }
   }
@@ -303,7 +341,9 @@
       return;
     }
     clearConfirming = false;
-    try { await rpc("ai/sessionClear", { workspaceId: app.activeId }); } catch { /* 忽略 */ }
+    const wsId = app.activeId;
+    try { await rpc("ai/sessionClear", { workspaceId: wsId }); } catch { /* 忽略 */ }
+    if (app.activeId !== wsId) return;
     historyList = [];
     viewing = null;
     view = "history";
@@ -329,7 +369,7 @@
     busy = true;
     scrollBottom();
 
-    const system = buildSystemPrompt(ws.name, scope, ctxItem?.text ?? "");
+    const system = buildSystemPrompt(ws.name, scope, ctxItem?.text ?? "", activeInst?.prompt ?? "");
     const ctx = { workspaceId: ws.id, scope, linked: null };
     let changedAny = false;
     logAI("user_question", { workspace: ws.name, question: q, autonomy, scope, hasContext: !!ctxItem });
@@ -415,12 +455,11 @@
   {#if open}
     <div class="ai-panel" style:right="{fabRight}px" style:bottom="{fabBottom + 56}px">
       <div class="ai-head">
-        <span class="ai-title"><Icon name="sparkles" size={15} />{t("aiAssistant")}</span>
+        <span class="ai-title"><Icon name="sparkles" size={24} />{t("aiAssistant")}</span>
         <span class="ai-scope" title={t("aiScopeHint")}>{scopeLabel}</span>
         <span class="ai-head-actions">
           {#if view === "chat"}
-            <IconButton icon="history" label={t("aiHistory")} onclick={openHistory} />
-            <IconButton icon="plus" label={t("aiClearChatHint")} onclick={clearChat} />
+            <IconButton class="head-big" icon="history" size={22} label={t("aiHistory")} onclick={openHistory} />
           {:else}
             <button class="new-chat" onclick={() => { view = "chat"; viewing = null; }}><Icon name="chevron-right" rotate={180} size={11} />{t("aiBack")}</button>
           {/if}
@@ -526,13 +565,37 @@
             </div>
             <div class="input-actions">
               <div class="input-tools">
-                <IconButton icon="plus" label={t("aiCtxAdd")} disabled={!contextAvailable || !!ctxItem} onclick={attachContext} />
+                <IconButton icon="plus" label={t("aiClearChatHint")} onclick={clearChat} />
+                <div class="ai-inst">
+                  <button
+                    class="input-tool inst-trigger"
+                    class:selected={!!activeInst}
+                    title={t("aiInstruction")}
+                    aria-expanded={instMenuOpen}
+                    onclick={() => { instMenuOpen = !instMenuOpen; autonomyMenuOpen = false; }}
+                  ><Icon name="sparkles" size={14} /><span>{activeInst ? activeInst.name : t("aiInstruction")}</span><Icon name="chevron-down" size={11} /></button>
+                  {#if instMenuOpen}
+                    <div class="input-menu inst-menu" role="menu">
+                      {#if instructions.length === 0}
+                        <div class="model-empty">{t("aiInstructionEmpty")}</div>
+                      {:else}
+                        <button role="menuitem" onclick={() => selectInstruction(null)}><span>{t("aiInstructionNone")}</span>{#if !activeInst}<Icon name="check" size={13} />{/if}</button>
+                        {#each instructions as inst (inst.id)}
+                          <button role="menuitem" onclick={() => selectInstruction(inst.id)}>
+                            <span><strong>{inst.name}</strong></span>
+                            {#if activeInstId === inst.id}<Icon name="check" size={13} />{/if}
+                          </button>
+                        {/each}
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
                 <div class="ai-autonomy">
                   <button
                     class="input-tool autonomy-trigger"
                     title={t("aiModeHint")}
                     aria-expanded={autonomyMenuOpen}
-                    onclick={() => { autonomyMenuOpen = !autonomyMenuOpen; modelMenuOpen = false; }}
+                    onclick={() => { autonomyMenuOpen = !autonomyMenuOpen; instMenuOpen = false; }}
                   ><Icon name="shield" size={14} /><span>{t(autonomy === "confirm" ? "aiAutonomyConfirm" : "aiAutonomyAuto")}</span><Icon name="chevron-down" size={11} /></button>
                   {#if autonomyMenuOpen}
                     <div class="input-menu autonomy-menu" role="menu">
@@ -543,28 +606,7 @@
                 </div>
               </div>
               <div class="input-tools right">
-                <div class="ai-model-picker">
-                  <button
-                    class="input-tool model-trigger"
-                    title={t("aiModel")}
-                    aria-expanded={modelMenuOpen}
-                    onclick={() => { modelMenuOpen = !modelMenuOpen; autonomyMenuOpen = false; if (modelMenuOpen) ensureModel().catch(() => {}); }}
-                  ><span>{modelLabel}</span><Icon name="chevron-down" size={11} /></button>
-                  {#if modelMenuOpen}
-                    <div class="input-menu model-menu" role="menu">
-                      {#if models.length === 0}
-                        <div class="model-empty">{t("aiNoModel")}</div>
-                      {:else}
-                        {#each models as model (`${model.configId}:${model.model}`)}
-                          <button role="menuitem" onclick={() => selectModel(model)}>
-                            <span><strong>{model.name || model.model}</strong>{#if model.name && model.name !== model.model}<small>{model.model}</small>{/if}</span>
-                            {#if selectedModel?.configId === model.configId && selectedModel?.model === model.model}<Icon name="check" size={13} />{/if}
-                          </button>
-                        {/each}
-                      {/if}
-                    </div>
-                  {/if}
-                </div>
+                <span class="model-static" title={modelLabel}>{modelLabel}</span>
                 <button class="ai-send" disabled={busy || !input.trim()} aria-busy={busy} aria-label={t("aiSend")} title={t("aiSend")} onclick={send}><Icon name="send-up" size={17} /></button>
               </div>
             </div>
@@ -629,6 +671,7 @@
     color: var(--color-primary, #2563eb);
   }
   .ai-head-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; }
+  .ai-head-actions :global(.head-big) { width: 38px; height: 38px; opacity: 0.78; }
   .new-chat {
     display: inline-flex; align-items: center; gap: 3px;
     border: 1px solid var(--color-border, #d4d4d8); background: none; cursor: pointer;
@@ -757,9 +800,18 @@
     cursor: pointer; font: inherit; font-size: 11.5px; opacity: 0.72;
   }
   .input-tool:hover, .input-tool[aria-expanded=true] { opacity: 1; background: color-mix(in srgb, var(--color-primary, #2563eb) 9%, transparent); }
-  .ai-autonomy, .ai-model-picker { position: relative; min-width: 0; }
-  .model-trigger { max-width: 150px; }
-  .model-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ai-autonomy, .ai-inst { position: relative; min-width: 0; }
+  .inst-trigger { max-width: 150px; }
+  .inst-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .inst-trigger.selected { opacity: 1; color: var(--color-primary, #2563eb); }
+  .autonomy-trigger span { white-space: nowrap; }
+  .inst-menu { width: 200px; max-height: 220px; overflow-y: auto; }
+  /* 模型只读展示：渠道与模型由 DBX 设置决定，面板内不提供选择 */
+  .model-static {
+    font-size: 11.5px; opacity: 0.55; max-width: 150px; padding: 0 6px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    user-select: none; cursor: default;
+  }
   .input-menu {
     position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 30;
     min-width: 148px; padding: 5px;
@@ -773,10 +825,7 @@
   }
   .input-menu button:hover { background: color-mix(in srgb, var(--color-primary, #2563eb) 9%, transparent); }
   .input-menu button > span { min-width: 0; }
-  .input-menu strong, .input-menu small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .input-menu strong { font-size: 12px; font-weight: 500; }
-  .input-menu small { margin-top: 2px; font-size: 10px; opacity: 0.5; }
-  .model-menu { left: auto; right: 0; width: 220px; max-height: 220px; overflow-y: auto; }
+  .input-menu strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; }
   .model-empty { max-width: 210px; padding: 8px; font-size: 11px; line-height: 1.5; opacity: 0.6; }
   .ai-send {
     display: inline-flex; align-items: center; justify-content: center; flex: none;
