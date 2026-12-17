@@ -118,7 +118,16 @@
         </svelte:boundary>
         <AiAssistant />
       {:else}
-        <div class="center"><div class="empty-hint">{t("emptyWorkspacesHint")}</div></div>
+        <div class="center">
+          <div class="fatal">
+            {#if app.error}
+              <p>{t("loadFailed")}</p>
+              <p class="detail">{app.error}</p>
+            {/if}
+            <p class="empty-hint">{t("emptyWorkspacesHint")}</p>
+            <button class="btn" onclick={() => (settingsOpen = true)}>{t("settings")}</button>
+          </div>
+        </div>
       {/if}
     </main>
   </div>

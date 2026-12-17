@@ -34,6 +34,7 @@
   onMount(async () => {
     info = await loadStorageInfo();
     dir = info.customDir || "";
+    if (info.available === false) migrate = false;
     const r = await loadUiState("ai.maxRounds");
     if (typeof r === "number" && r >= 5 && r <= 100) maxRounds = r;
     const list = await loadUiState("ai.instructions");

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -48,6 +49,8 @@ type plugin struct {
 	mu      sync.RWMutex
 	writeMu sync.Mutex
 	store   *Store
+	dataDir string
+	initErr error
 }
 
 func readOnlyMethod(method string) bool {
@@ -78,6 +81,9 @@ func (p *plugin) Handle(
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	if p.initErr != nil && method != "storage/getInfo" {
+		return nil, internalError(fmt.Errorf("storage initialization failed: %w", p.initErr))
+	}
 	if !readOnlyMethod(method) {
 		p.writeMu.Lock()
 		defer p.writeMu.Unlock()
@@ -250,16 +256,18 @@ func (p *plugin) Handle(
 }
 
 func main() {
-	store, err := OpenStore(resolveDataDir())
-	if err != nil {
-		log.Fatal(err)
+	dataDir := resolveDataDir()
+	store, initErr := OpenStore(dataDir)
+	if initErr != nil {
+		log.Printf("storage initialization failed: %v", initErr)
 	}
 	metadata := dbxpluginsdk.Metadata{
 		ID:           "com.nmgjiahang.dbx-plugin-pm",
-		Version:      "0.8.2",
+		Version:      "0.8.3",
 		Capabilities: []string{},
 	}
-	server := dbxpluginsdk.NewServer(metadata, &plugin{store: store})
+	p := &plugin{store: store, dataDir: dataDir, initErr: initErr}
+	server := dbxpluginsdk.NewServer(metadata, p)
 	if err := server.Serve(); err != nil {
 		log.Fatal(err)
 	}

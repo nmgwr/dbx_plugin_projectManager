@@ -134,9 +134,10 @@ func (p *plugin) StorageGetInfo() (any, *dbxpluginsdk.PluginError) {
 	def := defaultDataDir()
 	custom := readCustomDir(def)
 	return map[string]any{
-		"currentDir": p.store.dataDir,
+		"currentDir": p.dataDir,
 		"defaultDir": def,
 		"customDir":  custom,
+		"available":  p.initErr == nil,
 	}, nil
 }
 
@@ -152,7 +153,7 @@ func (p *plugin) StorageSetCustom(params json.RawMessage) (any, *dbxpluginsdk.Pl
 		return nil, e
 	}
 	def := defaultDataDir()
-	cur := p.store.dataDir
+	cur := p.dataDir
 	target := strings.TrimSpace(in.Dir)
 	if target == "" {
 		target = def
@@ -163,7 +164,7 @@ func (p *plugin) StorageSetCustom(params json.RawMessage) (any, *dbxpluginsdk.Pl
 		}
 		target = abs
 	}
-	if target == cur {
+	if target == cur && p.initErr == nil {
 		// 目录没变，只是补写/清除指针
 		if target == def {
 			os.Remove(pointerPath(def))
@@ -176,6 +177,9 @@ func (p *plugin) StorageSetCustom(params json.RawMessage) (any, *dbxpluginsdk.Pl
 	}
 
 	if in.Migrate {
+		if p.store == nil {
+			return nil, invalidParams("cannot migrate unavailable storage; retry without migration")
+		}
 		// 先把 WAL 里的内容 checkpoint 回主文件，保证只拷 data.db 也不丢数据。
 		p.store.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		if err := copyDirData(cur, target); err != nil {
@@ -212,7 +216,11 @@ func (p *plugin) swapStore(dir string) *dbxpluginsdk.PluginError {
 	}
 	old := p.store
 	p.store = st
-	old.Close()
+	p.dataDir = dir
+	p.initErr = nil
+	if old != nil {
+		old.Close()
+	}
 	return nil
 }
 
