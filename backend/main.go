@@ -12,10 +12,37 @@ import (
 	dbxpluginsdk "github.com/t8y2/dbx/plugins/sdk/go/dbx-plugin-sdk"
 )
 
+// stripWindowsVerbatimPrefix 去掉 Windows canonicalize 产生的 \\?\ / \\?\UNC\ 前缀。
+// 该前缀里的 "?" 会被 SQLite 驱动当作查询参数分隔符截断路径（见排查经验 #61）。
+func stripWindowsVerbatimPrefix(p string) string {
+	switch {
+	case strings.HasPrefix(p, `\\?\UNC\`):
+		return `\\` + p[len(`\\?\UNC\`):]
+	case strings.HasPrefix(p, `//?/UNC/`):
+		return `//` + p[len(`//?/UNC/`):]
+	case len(p) >= 6 && (strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `//?/`)) && p[5] == ':':
+		return p[4:]
+	default:
+		return p
+	}
+}
+
+func normalizeDataDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	dir = stripWindowsVerbatimPrefix(dir)
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	return abs
+}
+
 // defaultDataDir 是宿主下发的插件数据目录；开发宿主不下发时落到用户缓存目录，
 // 保证 dbx-plugin dev 里也能持久化联调。
 func defaultDataDir() string {
-	if dir := dbxpluginsdk.DataDir(); dir != "" {
+	if dir := normalizeDataDir(dbxpluginsdk.DataDir()); dir != "" {
 		if err := os.MkdirAll(dir, 0o700); err == nil {
 			return dir
 		}
@@ -263,7 +290,7 @@ func main() {
 	}
 	metadata := dbxpluginsdk.Metadata{
 		ID:           "com.nmgjiahang.dbx-plugin-pm",
-		Version:      "0.8.3",
+		Version:      "0.8.4",
 		Capabilities: []string{},
 	}
 	p := &plugin{store: store, dataDir: dataDir, initErr: initErr}

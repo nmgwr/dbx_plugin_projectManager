@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -161,8 +163,26 @@ var schema = []string{
 	`CREATE INDEX IF NOT EXISTS idx_ai_sessions_ws ON ai_sessions(workspace_id, updated_at)`,
 }
 
+// sqliteDSN 用 file: URI 传路径并转义特殊字符（?、#、%、空格、中文等），
+// 避免路径里的 "?"（如 Windows \\?\ 前缀）被当作查询参数起点而截断文件名。
+func sqliteDSN(dbPath string) string {
+	slash := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := &url.URL{Scheme: "file", Path: slash}
+	u.RawQuery = url.Values{
+		"_pragma": []string{"busy_timeout(5000)", "journal_mode(WAL)", "foreign_keys(1)"},
+	}.Encode()
+	return u.String()
+}
+
 func OpenStore(dataDir string) (*Store, error) {
-	db, err := sql.Open("sqlite", filepath.Join(dataDir, "data.db")+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	dataDir = normalizeDataDir(dataDir)
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(filepath.Join(dataDir, "data.db")))
 	if err != nil {
 		return nil, err
 	}

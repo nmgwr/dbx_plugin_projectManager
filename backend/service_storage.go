@@ -63,7 +63,7 @@ func (s *Service) SystemPickDirectory(params json.RawMessage) (any, *dbxpluginsd
 			`set f to choose folder with prompt "选择数据存储目录"`+"\n"+`POSIX path of f`)
 	case "windows":
 		cmd = exec.Command("powershell", "-NoProfile", "-Command",
-			`Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }`)
+			`[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }`)
 	default:
 		// 优先 zenity，退化 kdialog
 		if _, err := exec.LookPath("zenity"); err == nil {
@@ -77,8 +77,7 @@ func (s *Service) SystemPickDirectory(params json.RawMessage) (any, *dbxpluginsd
 		// 取消/关闭对话框：退出码非 0，静默返回 cancelled
 		return map[string]any{"cancelled": true}, nil
 	}
-	dir := strings.TrimSpace(string(out))
-	dir = strings.TrimSuffix(dir, "/")
+	dir := normalizeDataDir(strings.TrimRight(string(out), "\r\n"))
 	if dir == "" {
 		return map[string]any{"cancelled": true}, nil
 	}
@@ -104,12 +103,12 @@ func readCustomDir(defaultDir string) string {
 	if json.Unmarshal(b, &s) != nil {
 		return ""
 	}
-	return strings.TrimSpace(s.CustomDir)
+	return normalizeDataDir(s.CustomDir)
 }
 
 // validateWritableDir 确认目录可建可写，返回规整后的绝对路径。
 func validateWritableDir(dir string) (string, *dbxpluginsdk.PluginError) {
-	dir = strings.TrimSpace(dir)
+	dir = normalizeDataDir(strings.TrimSpace(dir))
 	if dir == "" {
 		return "", invalidParams("dir is required")
 	}
@@ -117,6 +116,7 @@ func validateWritableDir(dir string) (string, *dbxpluginsdk.PluginError) {
 	if err != nil {
 		return "", invalidParams("invalid dir")
 	}
+	abs = normalizeDataDir(abs)
 	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return "", invalidParams("cannot create dir: " + err.Error())
 	}
@@ -134,7 +134,7 @@ func (p *plugin) StorageGetInfo() (any, *dbxpluginsdk.PluginError) {
 	def := defaultDataDir()
 	custom := readCustomDir(def)
 	return map[string]any{
-		"currentDir": p.dataDir,
+		"currentDir": normalizeDataDir(p.dataDir),
 		"defaultDir": def,
 		"customDir":  custom,
 		"available":  p.initErr == nil,
@@ -153,7 +153,7 @@ func (p *plugin) StorageSetCustom(params json.RawMessage) (any, *dbxpluginsdk.Pl
 		return nil, e
 	}
 	def := defaultDataDir()
-	cur := p.dataDir
+	cur := normalizeDataDir(p.dataDir)
 	target := strings.TrimSpace(in.Dir)
 	if target == "" {
 		target = def
@@ -180,22 +180,33 @@ func (p *plugin) StorageSetCustom(params json.RawMessage) (any, *dbxpluginsdk.Pl
 		if p.store == nil {
 			return nil, invalidParams("cannot migrate unavailable storage; retry without migration")
 		}
-		// 先把 WAL 里的内容 checkpoint 回主文件，保证只拷 data.db 也不丢数据。
-		p.store.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-		if err := copyDirData(cur, target); err != nil {
-			return nil, invalidParams("migrate failed: " + err.Error())
+		if filepath.Clean(cur) != filepath.Clean(target) {
+			// 先把 WAL 里的内容 checkpoint 回主文件，保证只拷 data.db 也不丢数据。
+			p.store.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+			if err := copyDirData(cur, target); err != nil {
+				return nil, invalidParams("migrate failed: " + err.Error())
+			}
 		}
 	}
 
+	// 先开新库确认可用，再写指针并替换旧库；开库失败时旧库和原指针都不动，
+	// 避免指针指向坏目录导致重启后再次初始化失败。
+	st, err := OpenStore(target)
+	if err != nil {
+		return nil, internalError(err)
+	}
 	if target == def {
 		os.Remove(pointerPath(def))
-	} else {
-		if err := writePointer(def, target); err != nil {
-			return nil, internalError(err)
-		}
+	} else if err := writePointer(def, target); err != nil {
+		st.Close()
+		return nil, internalError(err)
 	}
-	if perr := p.swapStore(target); perr != nil {
-		return nil, perr
+	old := p.store
+	p.store = st
+	p.dataDir = target
+	p.initErr = nil
+	if old != nil {
+		old.Close()
 	}
 	return p.StorageGetInfo()
 }
@@ -206,22 +217,6 @@ func writePointer(defaultDir, customDir string) error {
 		return err
 	}
 	return os.WriteFile(pointerPath(defaultDir), b, 0o600)
-}
-
-// swapStore 关掉旧库、在新目录开库并替换。Handle 持写锁调用，等待在途读写结束。
-func (p *plugin) swapStore(dir string) *dbxpluginsdk.PluginError {
-	st, err := OpenStore(dir)
-	if err != nil {
-		return internalError(err)
-	}
-	old := p.store
-	p.store = st
-	p.dataDir = dir
-	p.initErr = nil
-	if old != nil {
-		old.Close()
-	}
-	return nil
 }
 
 // copyDirData 把源目录的 data.db*、files/、ui-storage.json 复制到目标目录。

@@ -3,7 +3,7 @@
   "description": "DBX 内的轻量项目管理：工作空间、任务看板、Markdown 文档、资料文件。",
   "icon": "assets/plugin.png",
   "license": "MIT",
-  "releaseNotes": "修复数据目录或 SQLite 初始化失败时插件后端提前退出、无法创建工作空间的问题。\n\n- 建库失败不再中断 DBX 初始化握手，界面会显示具体错误原因。\n- 空工作空间界面提供设置入口，可切换到可写的数据目录恢复。\n- 存储不可用时默认不迁移旧数据，切换后支持正常创建工作空间并持久化。",
+  "releaseNotes": "修复 Windows 下数据目录无法打开数据库、创建工作空间报错的问题（解决 #1 反馈）。\n\n- 修复 Windows 数据目录带 `\\\\?\\` 扩展路径前缀导致 SQLite 连接路径被截断、报 `storage initialization failed ... out of memory (14)` 的问题。\n- 统一 Windows、macOS、Linux 数据目录规整与标准 SQLite `file:` URI 路径格式，兼容中文、空格和 `?`、`#`、`%` 等特殊字符目录。\n- 切换数据目录改为先确认新库可用再写入配置，避免失败后重启仍报错；修复 Windows 目录选择器中文路径乱码。",
   "localizations": {
     "zh-CN": {
       "name": "轻量项目管理",
