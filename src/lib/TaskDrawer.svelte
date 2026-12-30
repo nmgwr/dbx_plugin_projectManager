@@ -140,6 +140,7 @@
 
   function onWindowKeydown(e) {
     if (e.key !== "Escape") return;
+    if (app.cardFieldsOpen) return;
     if (linkOpen || assetLinkOpen) {
       linkOpen = false;
       assetLinkOpen = false;

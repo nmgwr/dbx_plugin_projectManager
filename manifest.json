@@ -3,7 +3,7 @@
   "manifest_version": 1,
   "id": "com.nmgjiahang.dbx-plugin-pm",
   "name": "轻量项目管理",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "publisher": "nmgjiahang",
   "description": "DBX 内的轻量项目管理：工作空间、任务看板、Markdown 文档、资料文件。",
   "icon": "assets/plugin.png",
@@ -46,6 +46,62 @@
       "id": "com.nmgjiahang.dbx-plugin-pm.tools",
       "description": "轻量项目管理：工作空间的看板、文档、资料读写工具",
       "ai_tools": true
+    },
+    {
+      "type": "command",
+      "id": "com.nmgjiahang.dbx-plugin-pm.cmd.open",
+      "label": "打开轻量项目管理",
+      "description": "在新标签页打开轻量项目管理工作台",
+      "icon": "assets/plugin.png",
+      "action": {
+        "type": "open-workbench",
+        "workbench": "com.nmgjiahang.dbx-plugin-pm.main",
+        "presentation": "tab"
+      }
+    },
+    {
+      "type": "menus",
+      "id": "com.nmgjiahang.dbx-plugin-pm.menus.main",
+      "items": [
+        {
+          "location": "appToolbar",
+          "command": "com.nmgjiahang.dbx-plugin-pm.cmd.open",
+          "group": "navigation",
+          "order": 10,
+          "default_visible": true
+        },
+        {
+          "location": "commandPalette",
+          "command": "com.nmgjiahang.dbx-plugin-pm.cmd.open",
+          "group": "navigation",
+          "order": 10
+        }
+      ]
+    },
+    {
+      "type": "connection-provider",
+      "id": "com.nmgjiahang.dbx-plugin-pm.conn",
+      "label": "轻量项目管理",
+      "icon": "assets/plugin.png",
+      "database_type": "pm-workbench",
+      "description": "创建一个轻量项目管理连接入口，程序自动分配独立存储目录；可在连接工作台的设置里更改或迁移。",
+      "workbench": "com.nmgjiahang.dbx-plugin-pm.main",
+      "capabilities": [
+        "test",
+        "connect",
+        "disconnect"
+      ],
+      "fields": [
+        {
+          "key": "display_name",
+          "label": "连接名称",
+          "type": "text",
+          "binding": "name",
+          "required": true,
+          "default": "轻量项目管理",
+          "description": "显示在左侧连接列表中的名称。存储目录由程序自动分配，之后可在该连接工作台的「设置」里修改。"
+        }
+      ]
     }
   ],
   "localizations": {
@@ -56,6 +112,20 @@
         "com.nmgjiahang.dbx-plugin-pm.main": {
           "label": "轻量项目管理",
           "description": "工作空间、任务看板、Markdown 文档与资料文件管理。"
+        },
+        "com.nmgjiahang.dbx-plugin-pm.cmd.open": {
+          "label": "打开轻量项目管理",
+          "description": "在新标签页打开轻量项目管理工作台"
+        },
+        "com.nmgjiahang.dbx-plugin-pm.conn": {
+          "label": "轻量项目管理",
+          "description": "在左侧连接列表添加一个轻量项目管理入口（自动分配独立数据目录）。",
+          "fields": {
+            "display_name": {
+              "label": "连接名称",
+              "description": "显示在左侧连接列表中的名称。存储目录由程序自动分配，之后可在该连接工作台的「设置」里修改。"
+            }
+          }
         }
       }
     },
@@ -66,6 +136,20 @@
         "com.nmgjiahang.dbx-plugin-pm.main": {
           "label": "Light PM",
           "description": "Workspaces, task boards, Markdown docs and files."
+        },
+        "com.nmgjiahang.dbx-plugin-pm.cmd.open": {
+          "label": "Open Light PM",
+          "description": "Open the Light PM workbench in a new tab"
+        },
+        "com.nmgjiahang.dbx-plugin-pm.conn": {
+          "label": "Light PM",
+          "description": "Add a Light PM entry to the sidebar connections (independent data folder auto-assigned).",
+          "fields": {
+            "display_name": {
+              "label": "Connection name",
+              "description": "Name shown in the sidebar connections list. The data folder is auto-assigned and can be changed later in the connection workbench settings."
+            }
+          }
         }
       }
     }

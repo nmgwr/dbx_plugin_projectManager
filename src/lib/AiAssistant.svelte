@@ -6,10 +6,11 @@
   // 文档/资料=仅本栏目）；打开的任务/文档/资料默认带入上下文（可移除）。
   // 会话生命周期：失去焦点（切页签/打开任务/文档/资料/切空间）时归档到历史并开新会话，
   // 但运行中或有未读结果时保留；历史会话存数据目录 ai_sessions 表，可查看/继续。
-  import { onMount, untrack } from "svelte";
-  import { app, activeWorkspace, reloadBoardQuietly } from "./store.svelte.js";
-  import { rpc, aiCaps, aiListModels, pickDefaultModel, aiGenerateText, loadUiState, saveUiState } from "./bridge.js";
-  import { DEFAULT_AGENT_ROUNDS, isWriteTool, scopeOfTab, buildSystemPrompt, buildPrompt, parseAction, execTool, describeWrite, logAI, flushAILogs } from "./ai/agent.js";
+  import { onMount, onDestroy, untrack } from "svelte";
+  import { app, activeWorkspace } from "./store.svelte.js";
+  import { rpc, aiCaps, aiListModels, pickDefaultModel, aiGenerateText, aiCompletionStreamCap, aiGenerateTextStream, aiCancelGeneration, loadUiState, saveUiState } from "./bridge.js";
+  import { DEFAULT_AGENT_ROUNDS, needsWriteConfirm, refreshStoreQuietly, scopeOfTab, buildSystemPrompt, buildPrompt, parseAction, execTool, describeWrite, logAI, flushAILogs } from "./ai/agent.js";
+  import { looksLikeBrokenJson } from "./ai/protocol.js";
   import { mdToHtml } from "./ai/mdview.js";
   import Icon from "./Icon.svelte";
   import IconButton from "./IconButton.svelte";
@@ -34,6 +35,10 @@
   let maxRounds = $state(DEFAULT_AGENT_ROUNDS); // 执行轮次上限（设置里可调）
   let pendingConfirm = $state(null); // { tool, args, label, resolve }
   let errorText = $state(null);
+  let statusNote = $state("");
+  let showConsentTip = $state(false);
+  let stopRequested = false;         // 用户点了「停止」
+  let activeRequestId = null;        // 当前正在跑的流式生成 requestId（用于真正取消）
   let unread = $state(false);        // 面板关着时出了结果 → 红点提醒
   let listEl = $state(null);
 
@@ -114,6 +119,13 @@
     if (Array.isArray(list)) instructions = list.filter((x) => x && x.id && x.name);
     const instId = await loadUiState("ai.instructionId");
     if (typeof instId === "string" && instructions.some((x) => x.id === instId)) activeInstId = instId;
+    const tipDismissed = await loadUiState("ai.consentTipDismissed");
+    if (!tipDismissed) showConsentTip = true;
+  });
+
+  onDestroy(() => {
+    stopRequested = true;
+    if (activeRequestId) aiCancelGeneration(activeRequestId);
   });
 
   $effect(() => {
@@ -359,73 +371,287 @@
   }
 
   // ---------- Agent 主循环 ----------
+
+  function sleepMs(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function isCancelError(msg) {
+    return /cancelled|canceled|取消/i.test(String(msg || ""));
+  }
+
+  function makeStopError(kind) {
+    const err = new Error(kind === "user" ? "stopped by user" : "AI generation cancelled.");
+    if (kind === "user") err.stoppedByUser = true;
+    else err.modalCancelled = true;
+    return err;
+  }
+
+  function stopGeneration() {
+    if (!busy) return;
+    stopRequested = true;
+    statusNote = "";
+    if (activeRequestId) aiCancelGeneration(activeRequestId);
+    if (pendingConfirm) answerConfirm(false);
+  }
+
+  // 单次模型请求包装：非取消类错误（限流/空回复/网络波动/宿主残留 busy 锁）自动重试；弹窗取消与用户停止绝不重试。
+  // 桌面端优先走流式（能看到实时输出进度、可用 requestId 真正取消）；思考参数（reasoningEffort）完全不传，保持原模型配置。
+  async function callModel(promptText, model, maxRetries = 2) {
+    let lastErr = null;
+    const useStream = aiCompletionStreamCap();
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (stopRequested) throw makeStopError("user");
+      if (attempt > 0) {
+        statusNote = tf("aiRetrying", { n: attempt, max: maxRetries });
+        await sleepMs(1500 * attempt);
+      }
+      if (stopRequested) throw makeStopError("user");
+      const requestId = useStream ? `ai-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}` : "";
+      let streamedChars = 0;
+      if (useStream) activeRequestId = requestId;
+      try {
+        const raw = useStream
+          ? await aiGenerateTextStream({
+              configId: model.configId, model: model.model, prompt: promptText, requestId,
+              onDelta: (delta) => {
+                streamedChars += Array.from(delta).length;
+                statusNote = tf("aiStreamingProgress", { n: streamedChars });
+              },
+            })
+          : await aiGenerateText({ configId: model.configId, model: model.model, prompt: promptText });
+        const reply = String(raw ?? "");
+        if (!reply.trim()) throw new Error("AI returned an empty response.");
+        statusNote = "";
+        return reply;
+      } catch (e) {
+        lastErr = e;
+        const msg = String(e?.message ?? e);
+        statusNote = "";
+        logAI("model_error", { attempt, message: msg });
+        if (stopRequested) throw makeStopError("user");
+        if (isCancelError(msg)) throw makeStopError("modal");
+      } finally {
+        if (activeRequestId === requestId) activeRequestId = null;
+      }
+    }
+    throw lastErr || new Error("model request failed");
+  }
+
+  // 纯代码本地保底汇总（不消耗模型调用、不会再弹授权窗）：把本轮已完成写入与已读取内容交出来，绝不空手而归。
+  function buildLocalSummary(reasonText, toolMsgs) {
+    const writes = toolMsgs.filter((m) => m.wrote && m.ok);
+    const reads = toolMsgs.filter((m) => m.ok && !m.wrote && m.content && m.tool !== "get_current_time");
+    if (!writes.length && !reads.length) return "";
+    const parts = ["本次任务在结束前有进展已为你保留，整理如下："];
+    if (writes.length) {
+      parts.push("", "### 已完成的写入操作");
+      for (const w of writes) parts.push(`- ${w.summary}`);
+    }
+    if (reads.length) {
+      parts.push("", "### 已收集到的关键内容");
+      const recent = reads.slice(-4);
+      let budget = 7000;
+      for (const r of recent) {
+        const snippet = String(r.content).slice(0, Math.min(1600, budget));
+        if (!snippet || budget <= 0) break;
+        parts.push(`\n**${r.summary || r.tool}**：\n${snippet}`);
+        budget -= snippet.length;
+      }
+    }
+    parts.push("", `> 提前结束说明：${reasonText}`);
+    return parts.join("\n");
+  }
+
+  // 只把干净的最终文本交给界面：final JSON 取正文；坏 JSON / 半截 tool JSON 绝不原文贴给用户。
+  function extractCleanAnswer(reply) {
+    const s = String(reply ?? "").trim();
+    if (!s) return "";
+    const act = parseAction(s);
+    if (act?.action === "final") return act.text.trim();
+    if (looksLikeBrokenJson(s) || act?.action === "tool") return "";
+    return s;
+  }
+
+  async function dismissConsentTip() {
+    showConsentTip = false;
+    await saveUiState("ai.consentTipDismissed", true);
+  }
+
   async function send() {
     const q = input.trim();
     const ws = activeWorkspace();
     if (!q || busy || !ws) return;
     input = "";
     errorText = null;
+    stopRequested = false;
     messages = [...messages, { role: "user", content: q }];
     busy = true;
+    statusNote = "";
     scrollBottom();
 
     const system = buildSystemPrompt(ws.name, scope, ctxItem?.text ?? "", activeInst?.prompt ?? "");
-    const ctx = { workspaceId: ws.id, scope, linked: null };
+    const ctx = { workspaceId: ws.id, scope, linked: null, allowTemplate: /模板|占位|示例框架|空框架|骨架/.test(q) };
+    // conv 只给模型看（含原始 JSON 回复与内部纠错/追问提示），绝不渲染到聊天界面；
+    // messages 只放给用户看的气泡（提问、工具一行摘要、最终 Markdown 回复）。
+    const conv = messages.map((m) => m.role === "tool"
+      ? { role: "tool", tool: m.tool, content: String(m.content ?? m.summary ?? "") }
+      : { role: m.role, content: m.content });
+    const pushConv = (m) => { conv.push(m); };
+    const toolMsgs = [];
     let changedAny = false;
+    let usedTools = 0;
+    let writeCount = 0;
+    let deniedWrites = 0; // 用户拒绝过的写入数：被拒绝后绝不追问逼模型重试写/删
+    let formatRetries = 0;
+    let nudgeCount = 0;
+    let finalOutput = null;
+    let fatalReason = "";
+    let stoppedByUser = false;
+    let modalCancelled = false;
+
+    const wantsWrite = /写入|写到|写进|更新|修改|改一下|改名|重命名|追加|新建|创建|删除|删掉|移到|移动到|标为|标记.*完成|打勾|加标签|设标签|子任务|评论|关联|生成.*(文档|笔记|报告|月报|周报)|保存到|输出到.*文档|整理|汇总|写一.*(文档|篇|报告|月报|周报)|做一.*(文档|笔记)|建.*(任务|列|文件夹)/.test(q);
+
     logAI("user_question", { workspace: ws.name, question: q, autonomy, scope, hasContext: !!ctxItem });
+
     try {
       const model = await ensureModel();
       let hitLimit = false;
       for (let round = 1; round <= maxRounds; round++) {
-        const reply = String(await aiGenerateText({ configId: model.configId, model: model.model, prompt: buildPrompt(system, messages) }) ?? "");
+        if (stopRequested) throw makeStopError("user");
+        statusNote = "";
+        const reply = await callModel(buildPrompt(system, conv), model, 2);
         logAI("model_reply", { round, reply });
+        pushConv({ role: "assistant", content: reply });
         const act = parseAction(reply);
-        logAI("parsed_action", { round, action: act?.action ?? "unparseable_as_final", tool: act?.tool, note: act?.note });
-        if (!act || act.action === "final") {
-          const finalText = act?.text?.trim() || reply;
-          messages = [...messages, { role: "assistant", content: finalText }];
-          logAI("final_answer", { round, chars: finalText.length });
-          break;
+        logAI("parsed_action", { round, action: act?.action ?? "unparsed", tool: act?.tool });
+
+        if (act && act.action === "tool") {
+          formatRetries = 0;
+          usedTools++;
+          if (needsWriteConfirm(act.tool, autonomy)) {
+            statusNote = "";
+            const ok = await waitConfirm(act.tool, act.args);
+            logAI("write_confirm", { tool: act.tool, args: act.args, allowed: ok });
+            if (stopRequested) throw makeStopError("user");
+            if (!ok) {
+              deniedWrites++;
+              const summary = `🚫 ${t("aiDenied")}：${describeWrite(act.tool, act.args)}`;
+              messages = [...messages, { role: "tool", tool: act.tool, summary, ok: false }];
+              pushConv({ role: "tool", tool: act.tool, content: "用户拒绝了这次写入/删除操作，不要重复同样的操作，也不要变相换成别的写入工具强行执行；直接尊重用户决定结束本轮并用 final 说明未做变更，或先问清用户想怎么处理。" });
+              scrollBottom();
+              continue;
+            }
+          }
+          const r = await execTool(act.tool, act.args, ctx);
+          logAI("tool_result", { tool: act.tool, ok: r.ok, summary: r.summary });
+          messages = [...messages, { role: "tool", tool: act.tool, summary: r.summary, ok: r.ok }];
+          pushConv({ role: "tool", tool: act.tool, content: r.result });
+          toolMsgs.push({ role: "tool", tool: act.tool, summary: r.summary, ok: r.ok, wrote: !!r.wrote, content: r.result });
+          if (r.changed) changedAny = true;
+          if (r.wrote) writeCount++;
+          scrollBottom();
+          if (round === maxRounds) hitLimit = true;
+          continue;
         }
-        // 工具动作
-        if (isWriteTool(act.tool) && autonomy === "confirm") {
-          const ok = await waitConfirm(act.tool, act.args);
-          logAI("write_confirm", { tool: act.tool, args: act.args, allowed: ok });
-          if (!ok) {
-            messages = [...messages, { role: "tool", tool: act.tool, summary: `🚫 ${t("aiDenied")}：${describeWrite(act.tool, act.args)}`, content: "用户拒绝了这次写入操作，不要重复同样的写入；可以继续读取或直接回答。" }];
-            scrollBottom();
+
+        // final 动作（含截断救回的 final）
+        if (act && act.action === "final") {
+          // 用户明确要整理/写入文档却一次都没写成功：追问提醒（最多 2 次，防死循环，提示只给模型看）
+          if (wantsWrite && writeCount === 0 && deniedWrites === 0 && nudgeCount < 2) {
+            nudgeCount++;
+            logAI("nudge_continue", { round });
+            pushConv({ role: "user", content: "【继续执行提示】你刚才还没有执行任何写入/变更工具，但用户的要求看起来需要变更工作空间数据。请立即用对应工具执行：改已有文档用 update_doc，新建用 create_doc，改任务用 update_task/move_task，增删子任务/评论/标签/文件夹/关联用对应工具；删除类用户确认后即可执行。若你判断用户只是要文字回答而不需要改动数据，直接再次输出 final 给出完整答案。" });
             continue;
           }
+          finalOutput = act.text.trim() + (act.repaired ? "\n\n_" + t("aiOutputTruncatedNote") + "_" : "");
+          break;
         }
-        const r = await execTool(act.tool, act.args, ctx);
-        logAI("tool_result", { tool: act.tool, ok: r.ok, summary: r.summary });
-        messages = [...messages, { role: "tool", tool: act.tool, summary: r.summary, ok: r.ok, content: r.result }];
-        if (r.changed) changedAny = true;
-        scrollBottom();
-        if (round === maxRounds) hitLimit = true;
+
+        // 解析失败：坏 JSON 走格式纠错重试（纠错提示只进 conv，不污染用户界面）
+        if (looksLikeBrokenJson(reply)) {
+          formatRetries++;
+          logAI("format_retry", { round, count: formatRetries });
+          if (formatRetries <= 3) {
+            pushConv({ role: "user", content: "【格式纠正】你上一轮的输出不是完整合法的 JSON 动作（可能被长度截断）。请严格只输出一个完整 JSON 对象，不要 markdown 代码围栏：调工具用 {\"action\":\"tool\",\"tool\":\"...\",\"args\":{...}}，最终回答用 {\"action\":\"final\",\"text\":\"...\"}。若是在写文档，请改用 update_doc 分段写入，每次 content 不超过 800 字。" });
+            continue;
+          }
+          fatalReason = "模型连续多次输出不完整的格式";
+          break;
+        }
+
+        // 纯文本回复：若处于变更意图且还没写入成功，提醒一次继续用工具；否则视为正常文本答案直接展示
+        if (wantsWrite && writeCount === 0 && deniedWrites === 0 && usedTools > 0 && nudgeCount < 1) {
+          nudgeCount++;
+          pushConv({ role: "user", content: "【继续执行提示】请确认你是否还需要调用工具完成用户的数据变更要求：若需要请立即用 JSON 输出对应工具调用（如 update_doc/update_task/delete_doc 等，不要只在文字里声称已完成）；若用户只要文字回答，请直接输出 {\"action\":\"final\",\"text\":\"完整Markdown答案\"}。" });
+          continue;
+        }
+        finalOutput = reply.trim();
+        break;
       }
-      // 撞上限不代表没收获：强制收尾一轮，让模型把已读到的内容当场总结出来
-      if (hitLimit) {
+
+      if (hitLimit && !finalOutput && !stopRequested) {
         logAI("round_limit", {});
-        messages = [...messages, { role: "tool", tool: "system", summary: "", content: "【系统】已达最大执行轮次。不要再用 JSON 调用任何工具，直接用 Markdown 把目前已经查到的信息总结成最终回答（用 final 动作或纯文本均可）。" }];
-        const reply = String(await aiGenerateText({ configId: model.configId, model: model.model, prompt: buildPrompt(system, messages) }) ?? "");
-        logAI("model_reply", { round: "final-forced", reply });
-        const act = parseAction(reply);
-        const finalText = act?.text?.trim() || reply;
-        messages = [...messages, { role: "assistant", content: finalText + "\n\n_" + t("aiRoundLimit") + "_" }];
-        logAI("final_answer", { round: "final-forced", chars: finalText.length });
+        try {
+          pushConv({ role: "user", content: "【收尾要求】已达最大执行轮次，不要再调用任何工具，立即用 {\"action\":\"final\",\"text\":\"...\"} 把目前已经查到的信息和已完成的操作整理成最终回答。" });
+          const reply = await callModel(buildPrompt(system, conv), model, 1);
+          const clean = extractCleanAnswer(reply);
+          if (clean) finalOutput = clean + "\n\n_" + t("aiRoundLimit") + "_";
+          else fatalReason = "收尾响应格式异常";
+        } catch (e) {
+          if (e?.stoppedByUser || stopRequested) stoppedByUser = true;
+          else if (e?.modalCancelled) modalCancelled = true;
+          else fatalReason = String(e?.message ?? e);
+        }
       }
     } catch (e) {
-      errorText = String(e?.message ?? e);
-      logAI("error", { message: errorText });
-      messages = [...messages, { role: "assistant", content: "⚠️ " + errorText }];
+      if (e?.stoppedByUser || stopRequested) stoppedByUser = true;
+      else if (e?.modalCancelled) modalCancelled = true;
+      else fatalReason = String(e?.message ?? e);
+      logAI("loop_stopped", { reason: stoppedByUser ? "user_stop" : modalCancelled ? "modal_cancel" : fatalReason });
     } finally {
-      busy = false;
-      if (!open) unread = true;   // 后台干完活，亮红点等用户来看
-      if (changedAny) reloadBoardQuietly();
-      scrollBottom();
-      flushAILogs();
+      statusNote = "";
+      activeRequestId = null;
     }
+
+    // 兜底产出：用户主动停止或取消授权弹窗时绝不再调模型（不纠缠弹窗），直接给本地成果摘要或停止说明；
+    // 非取消类异常先尝试一次轻量收尾总结（流式优先），仍失败再用本地已收集成果摘要保底。
+    if (!finalOutput) {
+      const cancelled = stoppedByUser || modalCancelled;
+      if (!cancelled && !stopRequested) {
+        try {
+          const model = await ensureModel();
+          const finishPrompt = buildPrompt(system, [...conv, { role: "user", content: "【立即总结，不要再调用工具】刚才工具/格式执行遇到阻碍。请不要再调用任何工具，直接把目前已经掌握的信息整理成对用户友好的 Markdown 回答（不要输出工具 JSON，用 final 动作或直接输出 Markdown 正文均可）。" }]);
+          const requestId = aiCompletionStreamCap() ? `ai-fin-${Date.now().toString(36)}` : "";
+          const reply = requestId
+            ? await aiGenerateTextStream({ configId: model.configId, model: model.model, prompt: finishPrompt, requestId })
+            : await aiGenerateText({ configId: model.configId, model: model.model, prompt: finishPrompt });
+          finalOutput = extractCleanAnswer(reply);
+        } catch {
+          // 再失败走本地摘要保底，绝不再弹窗纠缠
+        }
+      }
+      if (!finalOutput) {
+        const reasonLabel = stoppedByUser ? t("aiStoppedByUser") : modalCancelled ? t("aiModalCancelled") : (fatalReason || t("aiUnknownStop"));
+        const localSummary = buildLocalSummary(reasonLabel, toolMsgs);
+        if (localSummary) finalOutput = localSummary;
+        else if (stoppedByUser) finalOutput = t("aiStoppedByUser");
+        else if (modalCancelled) finalOutput = t("aiModalCancelled");
+        else finalOutput = tf("aiFailedStart", { reason: fatalReason || t("aiUnknownStop") });
+      }
+    }
+
+    messages = [...messages, { role: "assistant", content: finalOutput }];
+    errorText = null;
+    busy = false;
+    statusNote = "";
+    logAI("final_answer", { chars: finalOutput.length });
+    if (!open) unread = true;
+    if (changedAny) {
+      refreshStoreQuietly(ws.id);
+    }
+    scrollBottom();
+    flushAILogs();
   }
 
   function clearChat() {
@@ -540,9 +766,16 @@
             </div>
           {/if}
           {#if busy && !pendingConfirm}
-            <div class="msg thinking"><Loading inline delay={0} /></div>
+            <div class="msg thinking"><Loading inline delay={0} />{#if statusNote}<span class="status-note">{statusNote}</span>{/if}</div>
           {/if}
         </div>
+
+        {#if showConsentTip}
+          <div class="consent-tip">
+            <span>{t("aiConsentTip")}</span>
+            <button class="tip-close" aria-label={t("close")} onclick={dismissConsentTip}><Icon name="close" size={11} /></button>
+          </div>
+        {/if}
 
         <div class="ai-inputbar">
           <div class="input-card">
@@ -606,8 +839,12 @@
                 </div>
               </div>
               <div class="input-tools right">
-                <span class="model-static" title={modelLabel}>{modelLabel}</span>
-                <button class="ai-send" disabled={busy || !input.trim()} aria-busy={busy} aria-label={t("aiSend")} title={t("aiSend")} onclick={send}><Icon name="send-up" size={17} /></button>
+                {#if busy}
+                  <button class="ai-stop" aria-label={t("aiStop")} title={t("aiStop")} onclick={stopGeneration}><Icon name="close" size={13} /><span>{t("aiStop")}</span></button>
+                {:else}
+                  <span class="model-static" title={modelLabel}>{modelLabel}</span>
+                  <button class="ai-send" disabled={!input.trim()} aria-label={t("aiSend")} title={t("aiSend")} onclick={send}><Icon name="send-up" size={17} /></button>
+                {/if}
               </div>
             </div>
           </div>
@@ -703,7 +940,25 @@
     border-radius: 6px;
   }
   .msg.tool.failed { color: #d97706; }
-  .msg.thinking { align-self: flex-start; opacity: 0.5; font-size: 12px; background: none; }
+  .msg.thinking { align-self: flex-start; opacity: 0.65; font-size: 12px; background: none; display: inline-flex; align-items: center; gap: 6px; }
+  .status-note { font-size: 11.5px; opacity: 0.85; }
+  .consent-tip {
+    display: flex; align-items: center; gap: 8px; margin: 0 12px 6px;
+    padding: 6px 10px; font-size: 11.5px; line-height: 1.5;
+    border: 1px solid color-mix(in srgb, var(--color-primary, #2563eb) 30%, transparent);
+    background: color-mix(in srgb, var(--color-primary, #2563eb) 6%, transparent);
+    border-radius: 8px; opacity: 0.92;
+  }
+  .consent-tip span { flex: 1; }
+  .tip-close { border: none; background: none; cursor: pointer; padding: 2px; color: inherit; opacity: 0.6; flex: none; display: inline-flex; }
+  .tip-close:hover { opacity: 1; }
+  .ai-stop {
+    display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 12px;
+    border: 1px solid color-mix(in srgb, #ef4444 45%, transparent); border-radius: 16px;
+    background: color-mix(in srgb, #ef4444 10%, transparent); color: #dc2626;
+    cursor: pointer; font: inherit; font-size: 12px; font-weight: 500;
+  }
+  .ai-stop:hover { background: color-mix(in srgb, #ef4444 18%, transparent); }
   /* 助手气泡的 Markdown 渲染 */
   .msg.md :global(p) { margin: 4px 0; }
   .msg.md :global(h1), .msg.md :global(h2), .msg.md :global(h3), .msg.md :global(h4) { margin: 8px 0 4px; font-size: 13px; }

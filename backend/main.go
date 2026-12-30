@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -37,6 +38,26 @@ func normalizeDataDir(dir string) string {
 		return filepath.Clean(dir)
 	}
 	return abs
+}
+
+// sameDirPath 跨平台比较目录是否相同：Windows 文件系统默认大小写不敏感。
+func sameDirPath(a, b string) bool {
+	a, b = normalizeDataDir(a), normalizeDataDir(b)
+	if a == "" || b == "" {
+		return a == b
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func storeCacheKey(dir string) string {
+	dir = normalizeDataDir(dir)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(dir)
+	}
+	return dir
 }
 
 // defaultDataDir 是宿主下发的插件数据目录；开发宿主不下发时落到用户缓存目录，
@@ -73,11 +94,15 @@ func resolveDataDir() string {
 // plugin 持有数据访问层并把 JSON-RPC 方法分发给 service 层。
 // service 层的方法签名与未来云端 REST API 一一对应，UI 不感知存储细节。
 type plugin struct {
-	mu      sync.RWMutex
-	writeMu sync.Mutex
-	store   *Store
-	dataDir string
-	initErr error
+	mu          sync.RWMutex
+	store       *Store
+	dataDir     string
+	initErr     error
+	storesMu    sync.Mutex
+	extraStores map[string]*Store
+	connMu      sync.Mutex
+	connDirs    map[string]connDirEntry
+	connWriteMu sync.Mutex
 }
 
 func readOnlyMethod(method string) bool {
@@ -108,15 +133,38 @@ func (p *plugin) Handle(
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	if p.initErr != nil && method != "storage/getInfo" {
-		return nil, internalError(fmt.Errorf("storage initialization failed: %w", p.initErr))
-	}
-	if !readOnlyMethod(method) {
-		p.writeMu.Lock()
-		defer p.writeMu.Unlock()
+	switch method {
+	case "connection/test":
+		return p.ConnectionTest(params)
+	case "connection/connect":
+		return p.ConnectionConnect(params)
+	case "connection/disconnect":
+		return p.ConnectionDisconnect(params)
+	case "storage/sessionInit":
+		return p.StorageSessionInit(params)
+	case "storage/connectionDirs":
+		return p.StorageConnectionDirs()
+	case "storage/checkConnDir":
+		return p.StorageCheckConnDir(params)
+	case "storage/updateConnDir":
+		p.connWriteMu.Lock()
+		defer p.connWriteMu.Unlock()
+		return p.StorageUpdateConnDir(params, emitter)
 	}
 
-	svc := &Service{store: p.store}
+	st, storeErr := p.storeForParams(params)
+	if storeErr != nil && method != "storage/getInfo" {
+		return nil, internalError(fmt.Errorf("storage initialization failed: %w", storeErr))
+	}
+	if st == nil && method != "storage/getInfo" {
+		return nil, internalError(fmt.Errorf("storage store unavailable"))
+	}
+	if !readOnlyMethod(method) {
+		st.writeMu.Lock()
+		defer st.writeMu.Unlock()
+	}
+
+	svc := &Service{store: st}
 	switch method {
 	// 工作空间
 	case "workspace/list":
@@ -221,9 +269,9 @@ func (p *plugin) Handle(
 		return svc.AssetPreview(params)
 	case "asset/open":
 		return svc.AssetOpen(params)
-	// 存储位置（走 plugin 方法：需要换 store）
+	// 存储位置（走 plugin 方法：需要换 store 或读会话目录）
 	case "storage/getInfo":
-		return p.StorageGetInfo()
+		return p.StorageGetInfoFor(st, storeErr, requestDataDir(params))
 	// 系统
 	case "system/pickDirectory":
 		return svc.SystemPickDirectory(params)
@@ -290,10 +338,16 @@ func main() {
 	}
 	metadata := dbxpluginsdk.Metadata{
 		ID:           "com.nmgjiahang.dbx-plugin-pm",
-		Version:      "0.8.4",
-		Capabilities: []string{},
+		Version:      "0.8.5",
+		Capabilities: []string{"connections"},
 	}
-	p := &plugin{store: store, dataDir: dataDir, initErr: initErr}
+	p := &plugin{
+		store:       store,
+		dataDir:     dataDir,
+		initErr:     initErr,
+		extraStores: map[string]*Store{},
+		connDirs:    loadConnDirs(),
+	}
 	server := dbxpluginsdk.NewServer(metadata, p)
 	if err := server.Serve(); err != nil {
 		log.Fatal(err)

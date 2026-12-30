@@ -129,16 +129,29 @@ func validateWritableDir(dir string) (string, *dbxpluginsdk.PluginError) {
 	return abs, nil
 }
 
-// StorageGetInfo 返回当前/默认/自定义三个路径，设置弹层用。
+// StorageGetInfo 返回当前会话/默认/自定义路径，设置弹层用（无参数调用时返回默认目录信息）。
 func (p *plugin) StorageGetInfo() (any, *dbxpluginsdk.PluginError) {
+	return p.StorageGetInfoFor(p.store, p.initErr, "")
+}
+
+func (p *plugin) StorageGetInfoFor(st *Store, storeErr error, reqDir string) (any, *dbxpluginsdk.PluginError) {
 	def := defaultDataDir()
-	custom := readCustomDir(def)
-	return map[string]any{
-		"currentDir": normalizeDataDir(p.dataDir),
+	cur := normalizeDataDir(p.dataDir)
+	if st != nil {
+		cur = st.dataDir
+	} else if d := normalizeDataDir(reqDir); d != "" {
+		cur = d
+	}
+	out := map[string]any{
+		"currentDir": cur,
 		"defaultDir": def,
-		"customDir":  custom,
-		"available":  p.initErr == nil,
-	}, nil
+		"customDir":  readCustomDir(def),
+		"available":  storeErr == nil && st != nil,
+	}
+	if storeErr != nil {
+		out["error"] = storeErr.Error()
+	}
+	return out, nil
 }
 
 // StorageSetCustom 切换数据目录。dir 为空串表示恢复默认；migrate=true 时
@@ -176,21 +189,34 @@ func (p *plugin) StorageSetCustom(params json.RawMessage) (any, *dbxpluginsdk.Pl
 		return p.StorageGetInfo()
 	}
 
+	// 迁移源目录取当前窗口正在使用的目录（多连接场景下默认目录可能与窗口目录不同）。
+	srcDir := cur
+	if reqDir := requestDataDir(params); reqDir != "" {
+		srcDir = reqDir
+	}
+
 	if in.Migrate {
-		if p.store == nil {
+		if srcDir == "" {
 			return nil, invalidParams("cannot migrate unavailable storage; retry without migration")
 		}
-		if filepath.Clean(cur) != filepath.Clean(target) {
+		if filepath.Clean(srcDir) != filepath.Clean(target) {
+			srcStore, err := p.resolveStore(srcDir)
+			if err != nil || srcStore == nil {
+				msg := "storage unavailable"
+				if err != nil {
+					msg = err.Error()
+				}
+				return nil, invalidParams("cannot migrate unavailable storage: " + msg)
+			}
 			// 先把 WAL 里的内容 checkpoint 回主文件，保证只拷 data.db 也不丢数据。
-			p.store.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-			if err := copyDirData(cur, target); err != nil {
+			srcStore.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+			if err := copyDirData(srcDir, target); err != nil {
 				return nil, invalidParams("migrate failed: " + err.Error())
 			}
 		}
 	}
 
-	// 先开新库确认可用，再写指针并替换旧库；开库失败时旧库和原指针都不动，
-	// 避免指针指向坏目录导致重启后再次初始化失败。
+	// 先开新库确认可用，再写指针并替换默认库；开库失败时默认库和原指针都不动。
 	st, err := OpenStore(target)
 	if err != nil {
 		return nil, internalError(err)
@@ -201,14 +227,28 @@ func (p *plugin) StorageSetCustom(params json.RawMessage) (any, *dbxpluginsdk.Pl
 		st.Close()
 		return nil, internalError(err)
 	}
+	p.storesMu.Lock()
+	if cached, ok := p.extraStores[target]; ok {
+		st.Close()
+		st = cached
+		delete(p.extraStores, target)
+	}
 	old := p.store
 	p.store = st
 	p.dataDir = target
 	p.initErr = nil
-	if old != nil {
+	oldStillUsed := false
+	for _, s := range p.extraStores {
+		if s == old {
+			oldStillUsed = true
+			break
+		}
+	}
+	p.storesMu.Unlock()
+	if old != nil && old != st && !oldStillUsed {
 		old.Close()
 	}
-	return p.StorageGetInfo()
+	return p.StorageGetInfoFor(st, nil, target)
 }
 
 func writePointer(defaultDir, customDir string) error {

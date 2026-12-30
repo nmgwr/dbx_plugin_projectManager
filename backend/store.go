@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -18,6 +19,7 @@ import (
 type Store struct {
 	db      *sql.DB
 	dataDir string
+	writeMu sync.Mutex
 }
 
 // schema 只随版本追加迁移，不修改已发布的语句。

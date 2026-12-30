@@ -1,12 +1,23 @@
 // 全局状态（Svelte 5 runes）+ 所有 RPC 动作。
 // 保存类操作走乐观更新：UI 先变、后台落库、失败回滚（见 doc/交互设计.md 第 4 节）。
-import { rpc, loadUiState, saveUiState } from "./bridge.js";
+import { rpc, loadUiState, saveUiState, setSessionDataDir, setSessionConnectionId, getHostContext, onHostContext, onEvent, reopenPluginConnection, listOwnConnections, openConnectionWorkbenchTab, closeCurrentWorkbench } from "./bridge.js";
+import { DEFAULT_CARD_FIELDS, CARD_STORAGE_KEY, normalizeCardFields } from "./cardFields.js";
 
 export const app = $state({
   workspaces: [],
   activeId: null,        // 当前工作空间 id
   columns: [],
   tasks: [],
+  dataDir: "",           // 当前窗口使用的数据目录
+  connectionId: "",      // 非空表示本窗口由左侧连接入口打开
+  connectionName: "",    // 当前连接名称（顶部来源标签用）
+  entryPicker: false,    // 右侧非连接入口：有多个/至少一个连接时先显示选择页
+  pickerConnections: [],
+  pickerDefaultDir: "",
+  pickerBusyId: "",
+  pickerError: "",
+  cardFields: { ...DEFAULT_CARD_FIELDS },
+  cardFieldsOpen: false,
   loading: true,         // 首次加载工作空间列表
   boardLoading: false,
   error: null,           // 可重试的加载错误
@@ -55,30 +66,194 @@ export function tasksOf(columnId) {
 
 const UI_STATE_KEY = "ui.state";
 
+let sessionSeq = 0;
+let contextWatchStarted = false;
+
+function connectionIdFromContext(ctx) {
+  if (!ctx || typeof ctx !== "object") return "";
+  if (typeof ctx.connectionId === "string" && ctx.connectionId.trim()) return ctx.connectionId.trim();
+  if (ctx.connection && typeof ctx.connection.id === "string" && ctx.connection.id.trim()) return ctx.connection.id.trim();
+  return "";
+}
+
+// 解析当前窗口应使用的数据目录并绑定到 RPC 桥：连接入口按 connectionId 映射，非连接入口用默认目录。
+async function resolveSessionDir() {
+  const ctx = await getHostContext();
+  const connectionId = connectionIdFromContext(ctx);
+  let res = await rpc("storage/sessionInit", { connectionId });
+  if (res?.needsReconnect && connectionId) {
+    try { await reopenPluginConnection(connectionId); } catch {}
+    for (let i = 0; i < 4 && res?.needsReconnect; i++) {
+      await new Promise((r) => setTimeout(r, 400));
+      res = await rpc("storage/sessionInit", { connectionId });
+    }
+  }
+  const dir = res?.dataDir || "";
+  setSessionDataDir(dir);
+  app.dataDir = dir;
+  app.connectionId = connectionId || res?.connectionId || "";
+  app.connectionName = res?.connectionName || "";
+  setSessionConnectionId(app.connectionId);
+}
+
+// 右侧/非连接入口：读本插件连接列表，≥1 个连接则准备选择页；0 个或宿主不支持返回 false 直接进默认数据。
+async function prepareEntryPicker() {
+  const list = await listOwnConnections();
+  if (!list || list.length === 0) return false;
+  const info = await rpc("storage/connectionDirs");
+  const byId = {};
+  for (const item of info?.items ?? []) byId[item.connectionId] = item;
+  app.pickerDefaultDir = info?.defaultDir || app.dataDir || "";
+  app.pickerConnections = list.filter((c) => c && c.id).map((c) => ({
+    id: c.id,
+    name: c.name || "轻量项目管理",
+    connected: !!(c.connected || c.isConnected),
+    dir: byId[c.id]?.dir || "",
+  }));
+  app.pickerError = "";
+  return true;
+}
+
+export async function refreshPickerDirs() {
+  if (!app.entryPicker) return;
+  await prepareEntryPicker().catch(() => {});
+}
+
 // ---------- 初始化 ----------
 
-export async function init() {
+export async function init(opts = {}) {
+  const seq = ++sessionSeq;
+  const skipPicker = !!opts.skipPicker;
   app.loading = true;
   app.error = null;
   try {
+    await resolveSessionDir();
+    if (seq !== sessionSeq) return;
+    if (!app.connectionId && !skipPicker) {
+      const showPicker = await prepareEntryPicker();
+      if (seq !== sessionSeq) return;
+      if (showPicker) {
+        app.entryPicker = true;
+        app.loading = false;
+        return;
+      }
+    }
+    app.entryPicker = false;
     const { workspaces } = await rpc("workspace/list");
+    if (seq !== sessionSeq) return;
     app.workspaces = workspaces.filter((w) => !w.archived);
-    const saved = await loadUiState(UI_STATE_KEY);
+    const [saved, savedCardFields] = await Promise.all([loadUiState(UI_STATE_KEY), loadUiState(CARD_STORAGE_KEY)]);
+    app.cardFields = normalizeCardFields(savedCardFields);
     const fallback = app.workspaces[0]?.id ?? null;
     app.activeId = app.workspaces.some((w) => w.id === saved?.activeId) ? saved.activeId : fallback;
     app.tab = saved?.tab ?? "overview";
-    if (saved?.docId) app.activeDocId = saved.docId;
+    app.activeDocId = (saved?.docId && saved?.dataDir === app.dataDir && saved?.activeId === app.activeId) ? saved.docId : null;
     if (app.activeId) await loadBoard(app.activeId);
     if (app.activeDocId) await openDoc(app.activeDocId);
   } catch (e) {
-    app.error = String(e?.message ?? e);
+    if (seq === sessionSeq) app.error = String(e?.message ?? e);
   } finally {
-    app.loading = false;
+    if (seq === sessionSeq) app.loading = false;
   }
 }
 
+// 宿主复用工作台标签页并推送新 context（例如点击另一个左侧连接）时，切到对应连接的数据目录。
+export function watchHostContext() {
+  if (contextWatchStarted) return;
+  contextWatchStarted = true;
+  onHostContext(async (ctx) => {
+    const nextConn = connectionIdFromContext(ctx);
+    if ((nextConn || "") === (app.connectionId || "")) return;
+    const seq = ++sessionSeq;
+    setSessionDataDir("");
+    setSessionConnectionId("");
+    app.loading = true;
+    app.error = null;
+    app.workspaces = [];
+    app.activeId = null;
+    app.columns = [];
+    app.tasks = [];
+    app.activeDocId = null;
+    app.activeDoc = null;
+    app.docTree = [];
+    app.assetFolders = [];
+    app.assetFiles = [];
+    closeTask();
+    closeAssetPreview();
+    try {
+      await resolveSessionDir();
+      if (seq !== sessionSeq) return;
+      const { workspaces } = await rpc("workspace/list");
+      if (seq !== sessionSeq) return;
+      app.workspaces = workspaces.filter((w) => !w.archived);
+      app.activeId = app.workspaces[0]?.id ?? null;
+      if (app.activeId) await loadBoard(app.activeId);
+    } catch (e) {
+      if (seq === sessionSeq) app.error = String(e?.message ?? e);
+    } finally {
+      if (seq === sessionSeq) app.loading = false;
+    }
+  });
+}
+
 function persistUiState() {
-  saveUiState(UI_STATE_KEY, { activeId: app.activeId, tab: app.tab, docId: app.activeDocId });
+  saveUiState(UI_STATE_KEY, { activeId: app.activeId, tab: app.tab, docId: app.activeDocId, dataDir: app.dataDir });
+}
+
+function persistCardFields() {
+  saveUiState(CARD_STORAGE_KEY, { ...app.cardFields });
+}
+
+export function setCardField(key, value) {
+  if (!(key in DEFAULT_CARD_FIELDS)) return;
+  app.cardFields = normalizeCardFields({ ...app.cardFields, [key]: !!value });
+  persistCardFields();
+}
+
+export function resetCardFields() {
+  app.cardFields = { ...DEFAULT_CARD_FIELDS };
+  persistCardFields();
+}
+
+export function openCardFieldsModal() {
+  app.cardFieldsOpen = true;
+}
+
+export function closeCardFieldsModal() {
+  app.cardFieldsOpen = false;
+}
+
+export async function enterDefaultFromPicker() {
+  if (app.pickerBusyId) return;
+  app.pickerBusyId = "default";
+  app.pickerError = "";
+  try {
+    await init({ skipPicker: true });
+  } finally {
+    app.pickerBusyId = "";
+  }
+}
+
+export async function enterConnectionFromPicker(connectionId) {
+  if (!connectionId || app.pickerBusyId) return;
+  app.pickerBusyId = connectionId;
+  app.pickerError = "";
+  try {
+    // 点击时实时读连接状态（防止选择页开着期间用户在左侧手动关闭了连接，缓存的 connected 是旧值）。
+    const list = await listOwnConnections();
+    const cur = Array.isArray(list) ? list.find((c) => c && c.id === connectionId) : null;
+    if (!cur) throw new Error("该连接已不存在或已被删除。");
+    if (!(cur.connected || cur.isConnected)) {
+      // 主动重连：清除宿主「用户手动关闭」标记并让 sidecar 记录最新目录映射，避免外壳报 closed by user。
+      await reopenPluginConnection(connectionId);
+    }
+    await openConnectionWorkbenchTab(connectionId);
+    closeCurrentWorkbench();
+  } catch (e) {
+    app.pickerError = String(e?.message ?? e);
+  } finally {
+    app.pickerBusyId = "";
+  }
 }
 
 export function setTab(tab) {
@@ -887,6 +1062,36 @@ export async function loadStorageInfo() {
 
 export async function saveStorageLocation(dir, migrate) {
   return rpc("storage/setCustom", { dir, migrate });
+}
+
+export function checkConnDirStorage(targetDir, aliveIds) {
+  return rpc("storage/checkConnDir", { connectionId: app.connectionId, dir: targetDir, aliveIds });
+}
+
+export function updateConnDirStorage(targetDir, migrate, aliveIds, confirmedIds) {
+  return rpc("storage/updateConnDir", { connectionId: app.connectionId, dir: targetDir, migrate, aliveIds, confirmedSharedIds: confirmedIds });
+}
+
+// 后端完成连接目录切换/迁移后广播，已打开的相关连接窗口静默刷新到新目录。
+let storageEventWatchStarted = false;
+export function watchStorageDirEvents() {
+  if (storageEventWatchStarted) return;
+  storageEventWatchStarted = true;
+  onEvent(async (msg) => {
+    if (msg?.method !== "pm/connDirsChanged") return;
+    const ids = Array.isArray(msg.params?.affectedConnectionIds) ? msg.params.affectedConnectionIds : [];
+    if (!app.connectionId || !ids.includes(app.connectionId)) return;
+    try {
+      await resolveSessionDir();
+      const { workspaces } = await rpc("workspace/list");
+      app.workspaces = (workspaces || []).filter((w) => !w.archived);
+      if (!app.workspaces.some((w) => w.id === app.activeId)) app.activeId = app.workspaces[0]?.id ?? null;
+      if (app.activeId) await loadBoard(app.activeId);
+      app.error = null;
+    } catch {
+      // 静默刷新失败不弹错，下次操作自然恢复
+    }
+  });
 }
 
 // 原生目录选择对话框（sidecar 调系统 API）；用户取消返回 null。选目录可能比较慢，给足超时。

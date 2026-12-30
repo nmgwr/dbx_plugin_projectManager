@@ -1,10 +1,11 @@
 <script>
   import { onMount } from "svelte";
   import { bridgeReady } from "./lib/bridge.js";
-  import { app, activeWorkspace, init, selectWorkspace, setTab, showToast } from "./lib/store.svelte.js";
+  import { app, activeWorkspace, init, selectWorkspace, setTab, showToast, openCardFieldsModal, closeCardFieldsModal, watchHostContext, watchStorageDirEvents } from "./lib/store.svelte.js";
   import { t, tf } from "./lib/i18n.js";
   import Icon from "./lib/Icon.svelte";
   import IconButton from "./lib/IconButton.svelte";
+  import Button from "./lib/Button.svelte";
   import Loading from "./lib/Loading.svelte";
   import Toast from "./lib/Toast.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
@@ -13,6 +14,8 @@
   import AssetsTab from "./lib/AssetsTab.svelte";
   import OverviewTab from "./lib/OverviewTab.svelte";
   import SettingsModal from "./lib/SettingsModal.svelte";
+  import CardFieldsModal from "./lib/CardFieldsModal.svelte";
+  import EntryPicker from "./lib/EntryPicker.svelte";
   import AiAssistant from "./lib/AiAssistant.svelte";
 
   let ready = $state(false);
@@ -22,6 +25,8 @@
   const ws = $derived(activeWorkspace());
 
   onMount(() => {
+    watchHostContext();
+    watchStorageDirEvents();
     const onRejection = (event) => {
       const error = event.reason;
       showToast(tf("operationFailed", { message: String(error?.message ?? error) }), "error");
@@ -85,12 +90,17 @@
   <div class="center"><Loading /></div>
 {:else}
   <div class="layout">
-    <Sidebar onselect={selectWorkspace} />
+    {#if !app.entryPicker}
+      <Sidebar onselect={selectWorkspace} />
+    {/if}
     <main class="main">
-      {#if ws}
+      {#if app.entryPicker}
+        <EntryPicker />
+      {:else if ws}
         <header class="topbar">
           <span class="dot" style:background={ws.color || "var(--color-primary, #2563eb)"}></span>
           <h1 class="ws-name">{ws.name}</h1>
+          <span class="src-tag" class:conn={!!app.connectionId} title={`${t("currentDataDirTip")}\n${app.dataDir}`}>{app.connectionId && app.connectionName ? app.connectionName : t("defaultDataTag")}</span>
           <nav class="tabs">
             {#each tabs as item (item.id)}
               <button
@@ -102,7 +112,12 @@
               ><Icon name={item.icon} size={15} />{item.label}</button>
             {/each}
           </nav>
-          <div class="settings-slot"><IconButton icon="settings" label={t("settings")} onclick={() => (settingsOpen = true)} /></div>
+          <div class="topbar-actions">
+            {#if app.tab === "board"}
+              <Button icon="board" onclick={openCardFieldsModal}>{t("cardDisplay")}</Button>
+            {/if}
+            <IconButton icon="settings" label={t("settings")} onclick={() => (settingsOpen = true)} />
+          </div>
         </header>
         <svelte:boundary>
           {@const Component = tabComponents[app.tab] ?? Board}
@@ -137,6 +152,10 @@
 
 {#if settingsOpen}
   <SettingsModal onclose={() => (settingsOpen = false)} />
+{/if}
+
+{#if app.cardFieldsOpen}
+  <CardFieldsModal />
 {/if}
 
 <style>
@@ -179,6 +198,13 @@
   }
   .dot { width: 10px; height: 10px; border-radius: 3px; flex: none; }
   .ws-name { min-width: 0; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; font-weight: 600; margin: 0; }
+  .src-tag {
+    flex: none; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 11px; line-height: 18px; padding: 0 8px;
+    border: 1px solid var(--color-border, #e4e4e7); border-radius: 999px;
+    opacity: 0.72; background: var(--color-card, #fff);
+  }
+  .src-tag.conn { opacity: 1; border-color: color-mix(in srgb, var(--color-primary, #2563eb) 40%, transparent); color: var(--color-primary, #2563eb); }
   @media (max-width: 700px) {
     .topbar { gap: 6px; }
     .ws-name { max-width: 150px; }
@@ -194,5 +220,5 @@
   }
   .tab.active { background: color-mix(in srgb, var(--color-primary, #2563eb) 12%, transparent); opacity: 1; font-weight: 600; }
   .tab:disabled { cursor: default; opacity: 0.35; }
-  .settings-slot { margin-left: auto; }
+  .topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
 </style>

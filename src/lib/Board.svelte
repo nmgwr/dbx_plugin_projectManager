@@ -2,7 +2,9 @@
   import {
     app, tasksOf, createTask, openTask, moveTask,
     createColumn, renameColumn, deleteColumn, reorderColumns,
+    openCardFieldsModal,
   } from "./store.svelte.js";
+  import { descriptionPreview, hasVisibleCardBadges } from "./cardFields.js";
   import { t, tf } from "./i18n.js";
   import TaskDrawer from "./TaskDrawer.svelte";
   import ContextMenu from "./ContextMenu.svelte";
@@ -31,6 +33,7 @@
         { label: t("addTask"), action: () => { addingInCol = col.id; newTaskTitle = ""; } },
         { label: t("rename"), action: () => startEditCol(col) },
         { label: t("addColumn"), action: () => { addingCol = true; newColName = ""; } },
+        { label: t("cardDisplaySettings"), action: () => openCardFieldsModal() },
         { separator: true },
         { label: t("delete"), danger: true, action: () => (confirmingColId = col.id) },
       ],
@@ -44,6 +47,7 @@
       y: e.clientY,
       items: [
         { label: t("openTaskCard"), action: () => openTask(task.id) },
+        { label: t("cardDisplaySettings"), action: () => openCardFieldsModal() },
         { label: t("delete"), danger: true, action: () => deleteTask(task.id) },
       ],
     };
@@ -290,27 +294,33 @@
               oncontextmenu={(e) => openTaskMenu(e, task)}
               onkeydown={(e) => e.key === "Enter" && openTask(task.id)}
             >
-              <span class="prio" style:background={priorityColors[task.priority] ?? "transparent"}></span>
+              {#if app.cardFields.priority}<span class="prio" style:background={priorityColors[task.priority] ?? "transparent"}></span>{/if}
               <div class="card-main">
                 <span class="card-title">{task.title}</span>
-                {#if (task.labels?.length ?? 0) > 0 || task.subtaskTotal > 0 || task.commentCount > 0 || task.linkCount > 0 || task.dueDate || task.assignee}
+                {#if app.cardFields.description}
+                  {@const desc = descriptionPreview(task.descriptionMd)}
+                  {#if desc}<div class="card-desc" title={desc}>{desc}</div>{/if}
+                {/if}
+                {#if hasVisibleCardBadges(task, app.cardFields)}
                   <div class="card-badges">
-                    {#each task.labels ?? [] as lb (lb.id)}
-                      <span class="badge label" style:--chip={lb.color || "#6b7280"}>{lb.name}</span>
-                    {/each}
-                    {#if task.assignee}
+                    {#if app.cardFields.labels}
+                      {#each task.labels ?? [] as lb (lb.id)}
+                        <span class="badge label" style:--chip={lb.color || "#6b7280"}>{lb.name}</span>
+                      {/each}
+                    {/if}
+                    {#if app.cardFields.assignee && task.assignee}
                       <span class="badge assignee"><Icon name="user" size={12} />{task.assignee}</span>
                     {/if}
-                    {#if task.subtaskTotal > 0}
+                    {#if app.cardFields.subtasks && task.subtaskTotal > 0}
                       <span class="badge" class:done={task.subtaskDone === task.subtaskTotal}><Icon name="task" size={12} />{task.subtaskDone}/{task.subtaskTotal}</span>
                     {/if}
-                    {#if task.commentCount > 0}
+                    {#if app.cardFields.commentCount && task.commentCount > 0}
                       <span class="badge"><Icon name="comment" size={12} />{task.commentCount}</span>
                     {/if}
-                    {#if task.linkCount > 0}
+                    {#if app.cardFields.linkCount && task.linkCount > 0}
                       <span class="badge"><Icon name="paperclip" size={12} />{task.linkCount}</span>
                     {/if}
-                    {#if task.dueDate}
+                    {#if app.cardFields.dueDate && task.dueDate}
                       <span class="badge" class:overdue={dueStatus(task) === "overdue"} class:today={dueStatus(task) === "today"}>
                         <Icon name={dueStatus(task) === "overdue" ? "warning" : "calendar"} size={12} />{task.dueDate.slice(5)}
                       </span>
@@ -435,6 +445,11 @@
   .prio { width: 4px; align-self: stretch; border-radius: 2px; flex: none; }
   .card-main { flex: 1; min-width: 0; }
   .card-title { display: block; line-height: 1.4; word-break: break-word; }
+  .card-desc {
+    margin-top: 3px; font-size: 12px; line-height: 1.4;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    opacity: 0.68;
+  }
   .card-badges {
     display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 5px;
     font-size: 11px; opacity: 0.75;

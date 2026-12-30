@@ -1,9 +1,8 @@
 <script>
-  // 设置弹层：数据存储位置。指针文件在默认目录（见 backend/service_storage.go），
-  // 保存后后端直接换库，前端重新 init 即可看到新目录的数据。
+  // 设置弹层：数据存储位置按连接管理（仅连接窗口可编辑；默认主界面只显示说明），另有 AI 设置与自定义指令。
   import { onMount } from "svelte";
-  import { init, loadStorageInfo, saveStorageLocation, pickDirectory } from "./store.svelte.js";
-  import { loadUiState, saveUiState } from "./bridge.js";
+  import { app, init, loadStorageInfo, pickDirectory, checkConnDirStorage, updateConnDirStorage } from "./store.svelte.js";
+  import { loadUiState, saveUiState, setSessionDataDir, listOwnConnections } from "./bridge.js";
   import { t } from "./i18n.js";
   import Loading from "./Loading.svelte";
   import Button from "./Button.svelte";
@@ -20,6 +19,7 @@
   let error = $state(null);
   let saved = $state(false);
   let picking = $state(false);
+  let sharedPrompt = $state(null); // { list: [{connectionId,name}] }
 
   let maxRounds = $state(50);
 
@@ -31,9 +31,11 @@
   let instError = $state(null);
   let instructionEditor = $state(null);
 
+  const isConn = $derived(!!app.connectionId);
+
   onMount(async () => {
     info = await loadStorageInfo();
-    dir = info.customDir || "";
+    dir = info.currentDir || "";
     if (info.available === false) migrate = false;
     const r = await loadUiState("ai.maxRounds");
     if (typeof r === "number" && r >= 5 && r <= 100) maxRounds = r;
@@ -100,22 +102,75 @@
     }
   }
 
-  async function save(useDefault = false) {
+  async function fetchAliveIds() {
+    const list = await listOwnConnections();
+    return Array.isArray(list) ? list.map((c) => c && c.id).filter(Boolean) : null;
+  }
+
+  async function saveConnDir() {
+    const target = dir.trim();
+    if (!target) {
+      error = t("connSelectDirRequired");
+      return;
+    }
     busy = true;
     error = null;
+    saved = false;
+    sharedPrompt = null;
     try {
-      const target = useDefault ? "" : dir.trim();
-      info = await saveStorageLocation(target, migrate);
-      dir = info.customDir || "";
-      saved = true;
-      // 后端已换库，前端重载让各列表与新数据目录一致
-      await init();
-      setTimeout(() => onclose?.(), 600);
+      const aliveIds = await fetchAliveIds();
+      const chk = await checkConnDirStorage(target, aliveIds);
+      if (chk.sameDir) {
+        await doUpdate(target, migrate, aliveIds, []);
+        return;
+      }
+      if (chk.sharedConnections && chk.sharedConnections.length > 0) {
+        sharedPrompt = { list: chk.sharedConnections };
+        return;
+      }
+      await doUpdate(target, migrate, aliveIds, []);
     } catch (e) {
       error = String(e?.message ?? e);
     } finally {
       busy = false;
     }
+  }
+
+  async function confirmShared() {
+    if (!sharedPrompt || busy) return;
+    busy = true;
+    error = null;
+    try {
+      const ids = sharedPrompt.list.map((x) => x.connectionId);
+      const aliveIds = await fetchAliveIds();
+      await doUpdate(dir.trim(), migrate, aliveIds, ids);
+    } catch (e) {
+      error = String(e?.message ?? e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function doUpdate(target, migrateFlag, aliveIds, confirmedIds) {
+    const res = await updateConnDirStorage(target, migrateFlag, aliveIds, confirmedIds);
+    if (!res || res.ok === false) {
+      if (res?.needConfirm && res.sharedConnections?.length) {
+        sharedPrompt = { list: res.sharedConnections };
+      } else {
+        error = res?.message || String(eMessageFallback());
+        sharedPrompt = null;
+      }
+      return;
+    }
+    sharedPrompt = null;
+    if (res.dataDir) setSessionDataDir(res.dataDir);
+    saved = true;
+    await init({ skipPicker: true });
+    setTimeout(() => onclose?.(), 650);
+  }
+
+  function eMessageFallback() {
+    return t("saveFailed");
   }
 </script>
 
@@ -149,38 +204,56 @@
     {:else}
       <div class="s-section">
         <div class="s-label">{t("storageLocation")}</div>
-        <div class="s-current">
-          <span class="s-cur-label">{t("currentDir")}</span>
-          <code class="s-path">{info.currentDir}</code>
-        </div>
+        {#if !isConn}
+          <div class="s-hint">{t("storagePerConnOnlyHint")}</div>
+        {:else}
+          <div class="s-current">
+            <span class="s-cur-label">{t("currentDir")}</span>
+            <code class="s-path">{info.currentDir}</code>
+          </div>
 
-        <div class="s-dir-row">
-          <input
-            class="s-input"
-            placeholder={info.defaultDir}
-            bind:value={dir}
-            onkeydown={(e) => e.key === "Enter" && save()}
-          />
-          <Button class="pick" icon="folder" busy={picking} disabled={busy} onclick={pick}>{t("pickDirectory")}</Button>
-        </div>
-        <div class="s-hint">{t("storageDirHint")}</div>
+          <div class="s-dir-row">
+            <input
+              class="s-input"
+              placeholder={info.defaultDir}
+              bind:value={dir}
+              disabled={busy || !!sharedPrompt}
+              onkeydown={(e) => e.key === "Enter" && !sharedPrompt && saveConnDir()}
+            />
+            <Button class="pick" icon="folder" busy={picking} disabled={busy || !!sharedPrompt} onclick={pick}>{t("pickDirectory")}</Button>
+          </div>
 
-        <label class="s-check">
-          <input type="checkbox" bind:checked={migrate} />
-          <span>{t("migrateData")}</span>
-        </label>
-        <div class="s-hint">{t("migrateDataHint")}</div>
+          <label class="s-check">
+            <input type="checkbox" bind:checked={migrate} disabled={busy || !!sharedPrompt} />
+            <span>{t("migrateData")}</span>
+          </label>
+          <div class="s-hint">{t("connMigrateHint")}</div>
 
-        {#if error}<div class="s-error">{error}</div>{/if}
-        {#if saved}<div class="s-ok">{t("storageSaved")}</div>{/if}
-
-        <div class="s-btns">
-          <Button variant="primary" busy={busy} onclick={() => save()}>{t("save")}</Button>
-          {#if info.customDir}
-            <Button disabled={busy} onclick={() => save(true)}>{t("restoreDefaultDir")}</Button>
+          {#if sharedPrompt}
+            <div class="s-share-box">
+              <div class="s-share-title">{t("connShareConfirmHint")}</div>
+              <ul class="s-share-list">
+                {#each sharedPrompt.list as item (item.connectionId)}
+                  <li>{item.name || item.connectionId}</li>
+                {/each}
+              </ul>
+              <div class="s-btns">
+                <Button variant="primary" busy={busy} onclick={confirmShared}>{t("confirmContinue")}</Button>
+                <Button disabled={busy} onclick={() => (sharedPrompt = null)}>{t("cancel")}</Button>
+              </div>
+            </div>
           {/if}
-          <Button onclick={onclose}>{t("cancel")}</Button>
-        </div>
+
+          {#if error}<div class="s-error">{error}</div>{/if}
+          {#if saved}<div class="s-ok">{t("storageSaved")}</div>{/if}
+
+          {#if !sharedPrompt}
+            <div class="s-btns">
+              <Button variant="primary" busy={busy} onclick={saveConnDir}>{t("save")}</Button>
+              <Button disabled={busy} onclick={onclose}>{t("cancel")}</Button>
+            </div>
+          {/if}
+        {/if}
       </div>
 
       <div class="s-section">
@@ -250,6 +323,14 @@
   .s-check input { cursor: pointer; }
   .s-error { margin-top: 10px; font-size: 12px; color: #dc2626; word-break: break-all; }
   .s-ok { margin-top: 10px; font-size: 12px; color: #16a34a; }
+  .s-share-box {
+    margin-top: 12px; padding: 10px 12px; border-radius: 8px;
+    border: 1px solid rgba(217, 119, 6, 0.4);
+    background: color-mix(in srgb, #f59e0b 10%, var(--color-card, #fff));
+    font-size: 12px; line-height: 1.5;
+  }
+  .s-share-title { font-weight: 600; }
+  .s-share-list { margin: 6px 0 0; padding-left: 20px; }
   .s-btns { display: flex; gap: 8px; margin-top: 14px; }
   .s-rounds-row { display: flex; align-items: center; gap: 8px; }
   .s-rounds-label { font-size: 12px; opacity: 0.8; }
